@@ -166,6 +166,12 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
         ("flash_rt.frontends.jax.pi0fast", "Pi0FastJaxFrontend"),
     ("pi0fast", "jax", "rtx_sm120"):
         ("flash_rt.frontends.jax.pi0fast", "Pi0FastJaxFrontend"),
+
+    # ── SmolVLA ── (SmolVLM2-500M + flow-matching action expert)
+    ("smolvla", "torch", "rtx_sm120"):
+        ("flash_rt.frontends.torch.smolvla_rtx", "SmolvlaTorchFrontendRtx"),
+    ("smolvla", "torch", "rtx_sm89"):
+        ("flash_rt.frontends.torch.smolvla_rtx", "SmolvlaTorchFrontendRtx"),
 }
 
 
