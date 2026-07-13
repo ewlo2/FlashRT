@@ -1,0 +1,38 @@
+# FlashRT — SmolVLA model configuration
+name: smolvla
+vision_type: smolvlm_vision     # NOT SigLIP — custom 12L vision encoder
+vlm_hidden: 960                  # SmolVLM2-500M hidden size
+expert_hidden: 720               # 960 * 0.75 multiplier
+vlm_layers: 16                   # first 16 of SmolVLM2's 32 layers
+expert_layers: 16                # interleaved self/cross-attention
+decoder_steps: 10                # default num_inference_steps
+action_dim: 32                   # max_action_dim (SmolVLA internal, padded)
+chunk_size: 50                   # SmolVLA chunk_size (H)
+
+# Attention — SmolVLM2 uses GQA: 15 heads, 5 KV heads (GQA=3)
+num_heads: 15
+num_kv_heads: 5
+head_dim: 64                     # 960 / 15 = 64
+rope_type: standard
+
+# FFN — SwiGLU (silu(gate) * up)
+activation: silu
+intermediate_size: 2560          # VLM FFN intermediate
+
+# Vision encoder (SmolVLM2 custom, NOT SigLIP)
+vision:
+  patch_size: 16
+  image_size: 512                # training input size
+  num_patches: 1024              # (512 / 16)^2 = 1024
+  hidden_dim: 768                # vision encoder hidden
+  num_layers: 12                 # custom vision encoder
+
+# Quantization (BF16 only initially)
+quant:
+  enabled: false
+  dtype: bf16
+  vision: bf16
+  encoder: bf16
+  decoder: bf16
+  action_head: bf16
+  calibration: runtime
