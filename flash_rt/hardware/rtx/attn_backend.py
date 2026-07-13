@@ -845,6 +845,29 @@ class RtxFlashAttnBackend:
         raise KeyError(f"unknown site {site!r}; known: {self._PROTOCOL_SITES}")
 
 
+# ── SmolVLA attention spec ────────────────────────────────────────────
+
+
+def make_smolvla_attention_spec():
+    """Attention sites for SmolVLA on RTX SM120.
+
+    Three attention patterns:
+      1. Vision encoder (12L): smolvlm_vision self-attention
+      2. VLM backbone (16L): SmolVLM2 GQA, hidden=960, 15 heads, 5 KV heads
+      3. Expert (16L): interleaved self-attn (even) / cross-attn (odd), hidden=720
+    """
+    spec = {}
+    for li in range(12):
+        spec[("vision", li)] = {"kernel": None}
+    for li in range(16):
+        spec[("vlm_encoder", li)] = {"kernel": "standard"}
+    for li in range(0, 16, 2):
+        spec[("expert_self", li)] = {"kernel": "standard"}
+    for li in range(1, 16, 2):
+        spec[("expert_cross", li)] = {"kernel": "standard"}
+    return spec
+
+
 # ─────────────────────────────────────────────────────────────────────────
 # Backwards-compatible alias — old name before the Torch-prefix drop.
 # External plugins pinned to ``from flash_rt.hardware.rtx.attn_backend
