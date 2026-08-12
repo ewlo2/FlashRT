@@ -145,6 +145,16 @@ option(FLASHRT_ENABLE_LINGBOT
        "Build LingBot-VLA Thor (sm_110) model kernels and bindings" ON)
 option(FLASHRT_ENABLE_MOTUS
        "Build Motus-specific RTX SM120 kernels and bindings" ON)
+# Qwen3 SM120 fp8 prefill attention (sage2 raw + fp8 GQA). The fp8 GQA kernel
+# uses >48KB of static shared memory, which the ptxas from CUDA 12.9+/13
+# accepts on sm90+ but CUDA 12.8 rejects — so on a CUDA-12.8-only toolchain
+# (the documented minimum for Blackwell) this group must be turned OFF or the
+# whole flash_rt_kernels link fails. OFF drops the kernels AND the
+# ENABLE_SAGE2_F8_RAW / ENABLE_QWEN3_FP8_PREFILL_ATTN compile-defs (bindings
+# are #ifdef-guarded in lockstep); the qwen3 prefill fast path self-gates at
+# runtime regardless.
+option(FLASHRT_ENABLE_QWEN3_PREFILL
+       "Build Qwen3 SM120 fp8 prefill attention kernels (needs CUDA 12.9+/13 ptxas)" ON)
 # qwen3_5_moe family (Nex-N2-mini / Qwen3.5-3.6-35B-A3B) RTX SM120 kernels.
 # OFF by default: these are NVFP4/sm_120a-only block-scaled kernels and must
 # not enter the default flash_rt_kernels build on SM89/87/110 or for models
@@ -650,7 +660,10 @@ endif()
 # ── Qwen3 SM120 fp8 prefill attention ──
 # Shared low-level sage2 fp8 code is compiled from a neutral Qwen3 object so
 # Qwen3 does not depend on FLASHRT_ENABLE_MOTUS. Runtime remains env-gated.
-if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
+# FLASHRT_ENABLE_QWEN3_PREFILL=OFF skips this object on CUDA-12.8-only
+# toolchains (the fp8 GQA kernel needs CUDA 12.9+/13 ptxas for >48KB static
+# shared memory on sm90+).
+if((GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121") AND FLASHRT_ENABLE_QWEN3_PREFILL)
   add_library(qwen3_prefill_sm120_obj OBJECT
     csrc/attention/sage2/sage2_attn_f8_raw.cu
     csrc/attention/fmha_fp8_causal_gqa_sm120.cu)
@@ -829,7 +842,8 @@ if(ENABLE_FA2)
   list(APPEND FA2_SRCS csrc/attention/fa2_wrapper.cu)
 
   # Causal FA2 forward. hdim=128 serves Qwen3-8B prefill; hdim=256
-  # serves Qwen3.6 full-attention prefill/verify chunks.
+  # serves Qwen3.6 full-attention prefill/verify chunks; hdim=64 serves
+  # SmolVLA expert self-attention (even layers, seqlen_k > seqlen_q).
   if("128" IN_LIST FA2_HDIMS AND "bf16" IN_LIST FA2_DTYPES)
     list(APPEND FA2_SRCS
       csrc/attention/fa2_causal_inst/flash_fwd_hdim128_bf16_sm80_causal.cu
@@ -842,7 +856,14 @@ if(ENABLE_FA2)
       csrc/attention/fa2_causal_inst/flash_fwd_split_hdim256_bf16_sm80_causal.cu
     )
   endif()
-  if("bf16" IN_LIST FA2_DTYPES AND ("128" IN_LIST FA2_HDIMS OR "256" IN_LIST FA2_HDIMS))
+  # hdim64 causal is no-split only (mirrors the non-causal hdim64 rule).
+  if("64" IN_LIST FA2_HDIMS AND "bf16" IN_LIST FA2_DTYPES)
+    list(APPEND FA2_SRCS
+      csrc/attention/fa2_causal_inst/flash_fwd_hdim64_bf16_sm80_causal.cu
+    )
+  endif()
+  if("bf16" IN_LIST FA2_DTYPES AND
+     ("64" IN_LIST FA2_HDIMS OR "128" IN_LIST FA2_HDIMS OR "256" IN_LIST FA2_HDIMS))
     list(APPEND FA2_SRCS csrc/attention/fa2_wrapper_causal.cu)
   endif()
 
@@ -1436,7 +1457,7 @@ if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121" OR
     ENABLE_DECODE_GEMV_M1=1)
 endif()
 
-if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
+if((GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121") AND FLASHRT_ENABLE_QWEN3_PREFILL)
   target_sources(flash_rt_kernels PRIVATE
     $<TARGET_OBJECTS:qwen3_prefill_sm120_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE

@@ -318,7 +318,7 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         weight_cache: if True (default), cache FP8-quantized weights to disk
             after first load. Only affects JAX.
         config: model config name: "pi05", "pi0", "groot", "groot_n17",
-            "pi0fast", "motus", "wan22_ti2v_5b", "cosmos3_video".
+            "pi0fast", "motus", "wan22_ti2v_5b", "cosmos3_video", "smolvla".
             "cosmos3_video" is a non-VLA text2video denoise model: drive it with
             set_prompt(ref=<reference dump>) + infer(...), not predict().
         device: ignored (auto-detects GPU). Reserved for future multi-GPU.
@@ -433,11 +433,12 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             "See docs/qwen3_vl_fp8_sm89.md and docs/qwen3_vl_nvfp4.md.")
 
     if config not in ("pi05", "groot", "groot_n17", "pi0", "pi0fast",
-                      "motus", "wan22_ti2v_5b", "cosmos3_video", "nexn2"):
+                      "motus", "wan22_ti2v_5b", "cosmos3_video", "nexn2",
+                      "smolvla"):
         raise ValueError(
             f"Unknown config: {config}. "
             f"Supported: pi05, groot, groot_n17, pi0, pi0fast, motus, "
-            f"wan22_ti2v_5b, cosmos3_video, nexn2")
+            f"wan22_ti2v_5b, cosmos3_video, nexn2, smolvla")
     if framework not in ("torch", "jax"):
         raise ValueError(
             f"Unknown framework: {framework}. Supported: torch, jax")
@@ -632,6 +633,11 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
     import inspect
     sig = inspect.signature(pipe_cls)
     kwargs: dict = {"num_views": num_views}
+    if config == "smolvla" and num_views == 2:
+        # The API default (2 views) is wrong for SmolVLA, whose pipeline
+        # is hardwired to 3 cameras. Pass None so the frontend resolves
+        # the view count from the checkpoint's own config.
+        kwargs["num_views"] = None
     if "hardware" in sig.parameters:
         kwargs["hardware"] = arch
     if "use_fp8" in sig.parameters:

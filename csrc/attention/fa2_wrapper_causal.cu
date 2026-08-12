@@ -181,6 +181,9 @@ extern "C" void fvk_attention_fa2_fwd_bf16_causal(
     float softmax_scale, int num_sms, cudaStream_t stream)
 {
     if ((head_dim != 128)
+#ifdef FA2_HAS_HDIM_64
+        && head_dim != 64
+#endif
 #ifdef FA2_HAS_HDIM_256
         && head_dim != 256
 #endif
@@ -188,11 +191,11 @@ extern "C" void fvk_attention_fa2_fwd_bf16_causal(
 #ifdef FA2_HAS_HDIM_256
         fprintf(stderr,
             "fvk_attention_fa2_fwd_bf16_causal: head_dim=%d not built. "
-            "Only head_dim=128 and 256 are currently instantiated.\n", head_dim);
+            "Only head_dim=64, 128 and 256 are currently instantiated.\n", head_dim);
 #else
         fprintf(stderr,
             "fvk_attention_fa2_fwd_bf16_causal: head_dim=%d not built. "
-            "Only head_dim=128 is currently instantiated.\n", head_dim);
+            "Only head_dim=64 and 128 are currently instantiated.\n", head_dim);
 #endif
         std::abort();
     }
@@ -211,6 +214,18 @@ extern "C" void fvk_attention_fa2_fwd_bf16_causal(
     int num_splits = setup_splitkv_causal(params, softmax_lse_accum_ptr, o_accum_ptr,
                                           num_sms, seqlen_q, seqlen_k,
                                           head_dim, batch, num_heads_q);
+#ifdef FA2_HAS_HDIM_64
+    if (head_dim == 64) {
+        // hdim64 has no split-KV instantiation (mirrors the non-causal
+        // wrapper's no-split rule for hdim64); the launch template
+        // ignores the accum pointers, so just clear them.
+        num_splits = 1;
+        params.softmax_lseaccum_ptr = nullptr;
+        params.oaccum_ptr = nullptr;
+        FLASH_NAMESPACE::run_mha_fwd_<cutlass::bfloat16_t, 64, true>(params, stream);
+        return;
+    }
+#endif
     if (head_dim == 128 && num_splits > 1) {
         FLASH_NAMESPACE::run_mha_fwd_splitkv_dispatch<cutlass::bfloat16_t, 128, true>(params, stream);
     } else if (head_dim == 128) {

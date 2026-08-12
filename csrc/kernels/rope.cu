@@ -170,10 +170,12 @@ __global__ void qkv_split_rope_kernel(
         }
     } else if (col < q_dim + k_dim) {
         int k_col = col - q_dim;
-        int pair = k_col / 2;
-        int is_odd = k_col & 1;
+        int k_head = k_col / head_dim;
+        int d_in_head = k_col % head_dim;
+        int pair = d_in_head / 2;
+        int is_odd = d_in_head & 1;
 
-        int pair_base_qkv = row * qkv_dim + q_dim + pair * 2;
+        int pair_base_qkv = row * qkv_dim + q_dim + k_head * head_dim + pair * 2;
         float x0 = bf16_to_f32(qkv[pair_base_qkv]);
         float x1 = bf16_to_f32(qkv[pair_base_qkv + 1]);
 
@@ -246,9 +248,11 @@ __global__ void qkv_split_rope_devpos_kernel(
         else             Q[out_idx] = f32_to_bf16(x1 * c + x0 * s);
     } else if (col < q_dim + k_dim) {
         int k_col = col - q_dim;
-        int pair = k_col / 2;
-        int is_odd = k_col & 1;
-        int pair_base_qkv = row * qkv_dim + q_dim + pair * 2;
+        int k_head = k_col / head_dim;
+        int d_in_head = k_col % head_dim;
+        int pair = d_in_head / 2;
+        int is_odd = d_in_head & 1;
+        int pair_base_qkv = row * qkv_dim + q_dim + k_head * head_dim + pair * 2;
         float x0 = bf16_to_f32(qkv[pair_base_qkv]);
         float x1 = bf16_to_f32(qkv[pair_base_qkv + 1]);
         int rope_base = row * head_dim + pair * 2;
@@ -310,9 +314,11 @@ __global__ void qkv_split_rope_kvcache_fp16_kernel(
     } else if (c < Q_dim + K_dim) {
         // K region: apply RoPE + write to KV cache
         int k_col = c - Q_dim;
-        int pair = k_col / 2;
-        int is_odd = k_col & 1;
-        int pair_base = s * qkv_stride + Q_dim + pair * 2;
+        int k_head = k_col / HD;
+        int d_in_head = k_col % HD;
+        int pair = d_in_head / 2;
+        int is_odd = d_in_head & 1;
+        int pair_base = s * qkv_stride + Q_dim + k_head * HD + pair * 2;
         float x0 = __half2float(qkv[pair_base]);
         float x1 = __half2float(qkv[pair_base + 1]);
         int rope_base = s * HD + pair * 2;

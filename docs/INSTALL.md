@@ -161,6 +161,13 @@ that require the gated bindings, such as Qwen3.6 / Nex-N2, Motus FP8/VAE, or
 non-VLA NVFP4 conversion flows. Those paths should use the default build until
 they have their own documented build profile.
 
+`FLASHRT_ENABLE_QWEN3_PREFILL` (default ON) builds the Qwen3 SM120 fp8 prefill
+attention kernels. The fp8 GQA kernel uses more than 48KB of static shared
+memory, which requires a CUDA 12.9+/13 `ptxas` on sm90+ — the CUDA-12.8
+minimum toolchain cannot compile it. On a CUDA-12.8-only machine, configure
+with `-DFLASHRT_ENABLE_QWEN3_PREFILL=OFF` (the Qwen3 prefill fast path
+self-gates at runtime; the VLA surface is unaffected).
+
 This option is a first step toward explicit build profiles. It is not yet a
 general `vla` / `llm` / `vlm` / `tts` / `video` profile system; it is a
 conservative opt-in compile-time reduction with tests covering the exported

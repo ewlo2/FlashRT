@@ -92,6 +92,16 @@ void time_unshuffle2_bf16(const __nv_bfloat16* x, __nv_bfloat16* out,
                           int B, int C, int T, int H, int W,
                           cudaStream_t stream = 0);
 
+// Pixel-shuffle inverse for vision connectors: groups an r x r block of
+// spatial patches into one token, stacking their channels. Reproduces the
+// reference ``pixel_shuffle`` view/permute/reshape chain (SmolVLM2
+// connector): out[t, h4*(r*C) + c*r + j] = in[(hg*r+h4)*W + wg*r+j, c],
+// with t = hg*OW + wg. `x` is (n_views*H*W, C) row-major, `out` is
+// (n_views*OH*OW, C*r*r) with OH = H/r, OW = W/r.
+void pixel_unshuffle_bf16(const __nv_bfloat16* x, __nv_bfloat16* out,
+                          int n_views, int H, int W, int C, int r,
+                          cudaStream_t stream = 0);
+
 void add_bias_ncdhw_bf16(__nv_bfloat16* x, const __nv_bfloat16* bias,
                          int B, int C, int T, int H, int W,
                          cudaStream_t stream = 0);

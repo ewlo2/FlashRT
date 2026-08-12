@@ -97,6 +97,23 @@ Baseline comparisons and source methodology live in [Benchmark Comparison](docs/
 | Jetson AGX Thor | max-perf | **8.1 ms/token** | **123 tok/s** | [Thor VLA](examples/thor/README.md#thor-vla-performance) |
 | RTX 5090 | max-perf | **2.39 ms/token** | **418 tok/s** | [Blackwell VLA](examples/blackwell/README.md#vla-latency-rtx-5090) |
 
+#### SmolVLA
+
+LeRobot-trained SmolVLA checkpoints (e.g. `lerobot/smolvla_base`) run end-to-end on RTX:
+`load_model(ckpt, config="smolvla")` → `model.predict(images, prompt, state=...)` →
+`(chunk, action_dim)` numpy actions. The frontend reads action/state dims and the
+3-view count from the checkpoint's own config, and denormalizes actions with the
+checkpoint's LeRobot MEAN_STD stats (per-domain — the default is the first sorted
+domain; pass `domain="so100-blue"` when constructing the frontend directly).
+
+| Hardware | Mode | Latency (wall-clock `predict()`) | Throughput | Source |
+|---|---|---:|---:|---|
+| RTX 5090 | max-perf | **21.3 ms** | **47 Hz** | [precision gate](tests/test_smolvla_precision.py) |
+
+Precision vs the PyTorch reference (RTX 5090, `smolvla_base`, so100 domain):
+hidden states cos **0.999839** (gate ≥ 0.998), action chunk cos **0.999998**
+(gate ≥ 0.995) — both sides seeded noise and denormalized to data space.
+
 #### LingBot-VLA
 
 | Hardware | Mode | Latency | Throughput | Source |

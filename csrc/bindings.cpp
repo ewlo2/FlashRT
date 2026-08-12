@@ -1349,6 +1349,13 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
                      reinterpret_cast<half*>(output), nv, to_stream(stream));
     }, py::arg("input"), py::arg("output"), py::arg("nv"), py::arg("stream") = 0);
 
+    // SmolVLM2 vision im2col: (nv, 3, 512, 512) BF16 NCHW → (nv*1024, 768)
+    m.def("patch_im2col_bf16", [](uintptr_t input, uintptr_t output, int nv, uintptr_t stream) {
+        patch_im2col_bf16(reinterpret_cast<const __nv_bfloat16*>(input),
+                          reinterpret_cast<__nv_bfloat16*>(output),
+                          nv, to_stream(stream));
+    }, py::arg("input"), py::arg("output"), py::arg("nv"), py::arg("stream") = 0);
+
     m.def("patch_embed_bias_pos", [](uintptr_t output, uintptr_t bias, uintptr_t pos_emb,
                                       int S, int D, int S_per_view, uintptr_t stream) {
         patch_embed_bias_pos(reinterpret_cast<half*>(output),
@@ -2391,6 +2398,15 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
     }, py::arg("x"), py::arg("b"), py::arg("S"), py::arg("D"),
        py::arg("stream") = 0);
 
+    m.def("scale_bf16",
+          [](uintptr_t x, int n, double scale, uintptr_t stream) {
+        extern void scale_bf16(
+            __nv_bfloat16*, int, float, cudaStream_t);
+        scale_bf16(reinterpret_cast<__nv_bfloat16*>(x),
+                   n, static_cast<float>(scale), to_stream(stream));
+    }, py::arg("x"), py::arg("n"), py::arg("scale"),
+       py::arg("stream") = 0);
+
     m.def("cast_fp16_to_bf16",
           [](uintptr_t in, uintptr_t out, int n, uintptr_t stream) {
         extern void cast_fp16_to_bf16(
@@ -3421,6 +3437,20 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
         py::arg("x"), py::arg("out"),
         py::arg("B"), py::arg("C"), py::arg("T"), py::arg("H"), py::arg("W"),
         py::arg("stream") = 0);
+
+    // Vision-connector pixel unshuffle: groups an r x r patch block into
+    // one token, stacking channels (SmolVLM2/SigLIP connectors). Matches
+    // the reference view/permute/reshape chain exactly.
+    m.def("pixel_unshuffle_bf16",
+        [](uintptr_t x, uintptr_t out,
+           int n_views, int H, int W, int C, int r, uintptr_t stream) {
+            pixel_unshuffle_bf16(typed_ptr<__nv_bfloat16>(x),
+                                 typed_ptr<__nv_bfloat16>(out),
+                                 n_views, H, W, C, r, to_stream(stream));
+        },
+        py::arg("x"), py::arg("out"),
+        py::arg("n_views"), py::arg("H"), py::arg("W"), py::arg("C"),
+        py::arg("r"), py::arg("stream") = 0);
 
     m.def("add_bias_ncdhw_bf16",
         [](uintptr_t x, uintptr_t bias,

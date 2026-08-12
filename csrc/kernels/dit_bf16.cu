@@ -292,6 +292,21 @@ void add_bias_bf16(__nv_bfloat16* x, const __nv_bfloat16* b,
 }
 
 // ────────────────────────────────────────────────────────────────────
+// In-place scalar multiply: x[i] *= scale — bf16 (fp32 math, bf16 out)
+// Matches torch's bf16 tensor * scalar rounding for embedding scaling.
+// ────────────────────────────────────────────────────────────────────
+__global__ void scale_bf16_kernel(__nv_bfloat16* x, int n, float scale) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        x[i] = __float2bfloat16(__bfloat162float(x[i]) * scale);
+    }
+}
+
+void scale_bf16(__nv_bfloat16* x, int n, float scale, cudaStream_t stream) {
+    scale_bf16_kernel<<<(n + 255) / 256, 256, 0, stream>>>(x, n, scale);
+}
+
+// ────────────────────────────────────────────────────────────────────
 // Cast fp16 ↔ bf16 (DiT input/output boundary)
 // ────────────────────────────────────────────────────────────────────
 __global__ void cast_fp16_to_bf16_kernel(const __half* in, __nv_bfloat16* out, int n) {

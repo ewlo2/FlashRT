@@ -17,3 +17,21 @@ def unnormalize_actions(actions, norm_stats):
         + q01[:dim]
     )
     return unnorm
+
+
+def unnormalize_actions_mean_std(actions, mean, std):
+    """Unnormalize actions using per-dimension mean/std statistics.
+
+    This is the LeRobot SmolVLA convention (``MEAN_STD`` in the policy
+    postprocessor): the model outputs normalized actions
+    ``x = (a - mean) / std``, so ``a = x * std + mean``. No clipping —
+    the [-1, 1] clip in :func:`unnormalize_actions` only applies to
+    q01/q99-normalized policies.
+    """
+    actions = np.asarray(actions, dtype=np.float32)
+    mean = np.asarray(mean, dtype=np.float32)
+    std = np.asarray(std, dtype=np.float32)
+    dim = min(actions.shape[-1], len(mean))
+    out = actions.copy()
+    out[..., :dim] = actions[..., :dim] * std[:dim] + mean[:dim]
+    return out
