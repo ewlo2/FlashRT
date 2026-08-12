@@ -93,6 +93,48 @@ void patch_im2col_uint8(const uint8_t* input, const half* lut, half* output,
         input, lut, output, nv);
 }
 
+// ── GPU im2col for SmolVLM2 vision (512×512, BF16, 16×16 patches) ──
+// Input:  (nv, 3, 512, 512) BF16, row-major NCHW
+// Output: (nv*1024, 768) BF16, each row = one 16×16×3 patch flattened
+//         in (ph, pw, c) order; patch grid (32, 32) row-major.
+// The patch-pixel order matches convert_smolvla_safetensors' patch
+// embedding permute (768, 3, 16, 16) -> (16, 16, 3, 768).
+__global__ void patch_im2col_bf16_512_kernel(
+    const __nv_bfloat16* __restrict__ input,   // (nv, 3, 512, 512)
+    __nv_bfloat16* __restrict__ output,        // (nv*1024, 768)
+    int nv)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = nv * 1024 * 768;
+    if (idx >= total) return;
+
+    int feat  = idx % 768;          // (kh, kw, c) flattened, kh slowest
+    int patch = idx / 768;          // [0, nv*1024)
+    int view  = patch / 1024;
+    int lp    = patch % 1024;       // patch within view
+    int ph    = lp / 32;            // patch grid row [0, 32)
+    int pw    = lp % 32;            // patch grid col [0, 32)
+
+    int kh = feat / 48;             // pixel row within patch [0, 16)
+    int kw = (feat % 48) / 3;       // pixel col within patch [0, 16)
+    int c  = feat % 3;              // channel [0, 3)
+
+    // Source index in (nv, 3, 512, 512) row-major NCHW
+    int src = view * (3 * 512 * 512) + c * (512 * 512)
+            + (ph * 16 + kh) * 512 + (pw * 16 + kw);
+    output[idx] = input[src];
+}
+
+void patch_im2col_bf16(const __nv_bfloat16* input, __nv_bfloat16* output,
+                       int nv, cudaStream_t stream)
+{
+    int total = nv * 1024 * 768;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    patch_im2col_bf16_512_kernel<<<blocks, threads, 0, stream>>>(
+        input, output, nv);
+}
+
 // ── Bias + positional embedding ──
 
 __global__ void patch_embed_bias_pos_kernel(

@@ -1152,7 +1152,8 @@ if(ENABLE_FA2 AND
   list(APPEND FA2_SRCS csrc/attention/fa2_wrapper.cu)
 
   # Causal FA2 forward. hdim=128 serves Qwen3-8B prefill; hdim=256
-  # serves Qwen3.6 full-attention prefill/verify chunks.
+  # serves Qwen3.6 full-attention prefill/verify chunks; hdim=64 serves
+  # SmolVLA expert self-attention (even layers, seqlen_k > seqlen_q).
   if("128" IN_LIST FA2_HDIMS AND "bf16" IN_LIST FA2_DTYPES)
     list(APPEND FA2_SRCS
       csrc/attention/fa2_causal_inst/flash_fwd_hdim128_bf16_sm80_causal.cu
@@ -1173,6 +1174,12 @@ if(ENABLE_FA2 AND
     list(APPEND FA2_SRCS
       csrc/attention/fa2_causal_inst/flash_fwd_hdim128_fp16_sm80_causal.cu
       csrc/attention/fa2_causal_inst/flash_fwd_split_hdim128_fp16_sm80_causal.cu
+    )
+  endif()
+  # hdim64 causal is no-split only (mirrors the non-causal hdim64 rule).
+  if("64" IN_LIST FA2_HDIMS AND "bf16" IN_LIST FA2_DTYPES)
+    list(APPEND FA2_SRCS
+      csrc/attention/fa2_causal_inst/flash_fwd_hdim64_bf16_sm80_causal.cu
     )
   endif()
   # The adapter references causal entries in every matrix. This wrapper also

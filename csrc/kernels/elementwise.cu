@@ -535,6 +535,49 @@ void time_unshuffle2_bf16(const __nv_bfloat16* x, __nv_bfloat16* out,
         x, out, C, T, H, W, n);
 }
 
+// ── Pixel unshuffle (vision connector) ──
+// See the .cuh comment for the index derivation; this is the inverse of
+// torch.nn.functional.pixel_unshuffle on a (H, W, C) patch grid.
+__global__ void pixel_unshuffle_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int H, int W, int C, int r, long long n) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+
+    const long long OC = (long long)C * r * r;  // out channels per token
+    const int OH = H / r, OW = W / r;
+    const long long view_tokens = (long long)OH * OW;
+    const long long view_in = (long long)H * W * C;
+
+    const long long t = idx / OC;
+    const long long ch = idx % OC;
+    const int hg = (int)((t % view_tokens) / OW);
+    const int wg = (int)((t % view_tokens) % OW);
+    const long long view = t / view_tokens;
+
+    // Channel layout inside a (r*C) block: j*C + c — the reference's
+    // view(..., C*r) splits the channel dim into [j][c] with j slowest.
+    const int h4 = (int)(ch / ((long long)r * C));
+    const long long rem = ch % ((long long)r * C);
+    const int c = (int)(rem % C);
+    const int j = (int)(rem / C);
+
+    const long long src = view * view_in
+        + (long long)(hg * r + h4) * W * C
+        + (long long)(wg * r + j) * C
+        + c;
+    out[idx] = x[src];
+}
+
+void pixel_unshuffle_bf16(const __nv_bfloat16* x, __nv_bfloat16* out,
+                          int n_views, int H, int W, int C, int r,
+                          cudaStream_t stream) {
+    const long long n = (long long)n_views * (H / r) * (W / r) * C * r * r;
+    pixel_unshuffle_bf16_kernel<<<(unsigned)((n + 255) / 256), 256, 0, stream>>>(
+        x, out, H, W, C, r, n);
+}
+
 __global__ void add_bias_ncdhw_bf16_kernel(__nv_bfloat16* __restrict__ x,
                                            const __nv_bfloat16* __restrict__ bias,
                                            int C, int T, int H, int W,

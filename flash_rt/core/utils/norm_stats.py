@@ -357,3 +357,209 @@ def pi05_candidates(checkpoint_dir: pathlib.Path) -> list[pathlib.Path]:
         home / ".cache" / "openpi" / "openpi-assets" / "checkpoints" / "pi05_droid_pytorch" / "assets" / "droid" / "norm_stats.json",
         *lerobot_candidates(checkpoint_dir),
     ]
+
+
+# ──────────────────────────────────────────────────────────────────────
+# SmolVLA path — LeRobot MEAN_STD multi-domain stats
+# ──────────────────────────────────────────────────────────────────────
+# SmolVLA (lerobot/smolvla_base) normalizes actions with per-dimension
+# mean/std (MEAN_STD) rather than the q01/q99 percentile affine above.
+# Stats ship per-domain in the normalizer / unnormalizer processor
+# safetensors under flat keys like ``so100.buffer.action.mean`` /
+# ``so100.buffer.action.std`` (state, when present:
+# ``<domain>.buffer.observation.state.mean`` / ``.std``). One checkpoint
+# can carry several domains (e.g. ``so100``, ``so100-blue``,
+# ``so100-red``); the loader selects one and says loudly which.
+
+_SMOLVLA_POSTPROCESSOR_GLOB = (
+    "policy_postprocessor_step_*_unnormalizer_processor.safetensors")
+_SMOLVLA_PREPROCESSOR_GLOB = (
+    "policy_preprocessor_step_*_normalizer_processor.safetensors")
+_SMOLVLA_STAT_SUFFIXES = ("mean", "std")
+
+
+def _extract_smolvla_domains(tensors: dict, feature: str) -> dict:
+    """Map domain → {"mean": [...], "std": [...]} for one feature.
+
+    Feature names carry dots (``observation.state``), so keys are
+    matched by stripping the ``<domain>.buffer.`` prefix rather than
+    splitting naively on ``.``.
+    """
+    out: dict = {}
+    for key, tensor in tensors.items():
+        if "." not in key:
+            continue
+        dom, _, rest = key.partition(".")
+        if not dom or not rest.startswith("buffer."):
+            continue
+        rest = rest[len("buffer."):]
+        if rest not in (f"{feature}.{stat}" for stat in _SMOLVLA_STAT_SUFFIXES):
+            continue
+        stat = rest.rsplit(".", 1)[1]
+        values = tensor.reshape(-1).tolist()
+        if dom in out and stat in out[dom]:
+            logger.warning(
+                "smolvla: duplicate stat key %r; keeping the first",
+                key)
+            continue
+        out.setdefault(dom, {})[stat] = values
+    return out
+
+
+def read_smolvla_config(checkpoint_dir) -> dict:
+    """Read a LeRobot SmolVLA checkpoint and return the facts the
+    frontend needs: ``chunk_size``, ``max_action_dim``,
+    ``max_state_dim``, ``action_dim``, ``state_dim``, ``num_views`` and
+    ``camera_keys``.
+
+    ``config.json`` carries the first three but not the per-feature
+    dims / view count — those live in the ``policy_preprocessor.json`` /
+    ``policy_postprocessor.json`` ``features`` blocks (e.g.
+    ``action.shape: [6]``, ``observation.state.shape: [6]``, three
+    ``observation.image*`` entries). The tokenizer facts
+    (``tokenizer_name``, ``tokenizer_max_length``) come from the
+    ``tokenizer_processor`` step. Fields that cannot be resolved
+    from the checkpoint are omitted so callers fall back to their own
+    defaults.
+    """
+    ckpt = pathlib.Path(checkpoint_dir)
+    out: dict = {}
+
+    try:
+        with open(ckpt / "config.json") as f:
+            cfg = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning("smolvla: cannot read config.json under %s: %s",
+                       ckpt, e)
+        cfg = {}
+    for key in ("chunk_size", "max_action_dim", "max_state_dim"):
+        if key in cfg:
+            out[key] = cfg[key]
+
+    features: dict = {}
+    for name in ("policy_postprocessor.json", "policy_preprocessor.json"):
+        try:
+            with open(ckpt / name) as f:
+                proc = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            logger.debug("smolvla: cannot read %s: %s", name, e)
+            continue
+        for step in proc.get("steps", []):
+            feats = step.get("config", {}).get("features")
+            if isinstance(feats, dict):
+                features.update(feats)
+
+    for feature, dim in (("action", "action_dim"),
+                         ("observation.state", "state_dim")):
+        shape = features.get(feature, {}).get("shape")
+        if shape:
+            out[dim] = shape[0]
+    cam_keys = sorted(k for k in features if k.startswith("observation.image"))
+    if cam_keys:
+        out["num_views"] = len(cam_keys)
+        out["camera_keys"] = cam_keys
+
+    # Tokenizer facts (reference-matching prompt tokenization): the
+    # ``tokenizer_processor`` step names the HuggingFace tokenizer and its
+    # exact padding contract.
+    for name in ("policy_preprocessor.json", "policy_postprocessor.json"):
+        try:
+            with open(ckpt / name) as f:
+                proc = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        for step in proc.get("steps", []):
+            if step.get("registry_name") != "tokenizer_processor":
+                continue
+            cfg = step.get("config", {})
+            if cfg.get("tokenizer_name"):
+                out["tokenizer_name"] = cfg["tokenizer_name"]
+            if cfg.get("max_length"):
+                out["tokenizer_max_length"] = cfg["max_length"]
+    return out
+
+
+def load_smolvla_norm_stats(checkpoint_dir, *, domain: Optional[str] = None) -> dict:
+    """Load LeRobot SmolVLA MEAN_STD action (and optional state) stats.
+
+    Args:
+        checkpoint_dir: the SmolVLA checkpoint root directory.
+        domain: explicit domain to select (e.g. ``"so100"``,
+            ``"so100-blue"``). Defaults to the first domain in sorted
+            order; the choice (and the full available list) is logged
+            loudly so silent domain mismatch is hard.
+
+    Returns::
+
+        {"actions": {"mean": [...], "std": [...]},
+         "state": {"mean": [...], "std": [...]} | None,
+         "domain": <chosen>, "available_domains": [...]}
+
+    Raises:
+        FileNotFoundError: no unnormalizer processor safetensors, or no
+            ``<domain>.buffer.action.mean/std`` keys found.
+        ValueError: an explicit ``domain`` is not among the available
+            domains, or mean/std lengths disagree.
+    """
+    ckpt = pathlib.Path(checkpoint_dir)
+    post = sorted(ckpt.glob(_SMOLVLA_POSTPROCESSOR_GLOB))
+    pre = sorted(ckpt.glob(_SMOLVLA_PREPROCESSOR_GLOB))
+    if not post:
+        raise FileNotFoundError(
+            f"SmolVLA norm stats not found: no {_SMOLVLA_POSTPROCESSOR_GLOB} "
+            f"under {ckpt}. LeRobot SmolVLA checkpoints ship the "
+            "postprocessor safetensors; point the frontend at a real "
+            "checkpoint directory.")
+    try:
+        from safetensors import safe_open
+    except ImportError as e:
+        raise FileNotFoundError(
+            f"SmolVLA norm stats require safetensors ({e}); install it.") from e
+
+    with safe_open(post[0], framework="np") as f:
+        post_tensors = {k: f.get_tensor(k) for k in f.keys()}
+    pre_tensors: dict = {}
+    if pre:
+        with safe_open(pre[0], framework="np") as f:
+            pre_tensors = {k: f.get_tensor(k) for k in f.keys()}
+
+    action_domains = _extract_smolvla_domains(post_tensors, "action")
+    state_domains = _extract_smolvla_domains(pre_tensors, "observation.state")
+    if not action_domains:
+        raise FileNotFoundError(
+            f"SmolVLA action stats not found in {post[0].name}: expected "
+            "<domain>.buffer.action.mean/std keys (saw: "
+            f"{sorted(post_tensors)[:8]}).")
+
+    available = sorted(action_domains)
+    chosen = domain if domain is not None else available[0]
+    if chosen not in action_domains:
+        raise ValueError(
+            f"SmolVLA domain {chosen!r} not among available: {available}.")
+
+    action = action_domains[chosen]
+    if len(action["mean"]) != len(action["std"]):
+        raise ValueError(
+            f"SmolVLA domain {chosen!r}: action mean ({len(action['mean'])}) "
+            f"and std ({len(action['std'])}) lengths disagree.")
+    state = state_domains.get(chosen)
+    if state is not None and len(state["mean"]) != len(state["std"]):
+        raise ValueError(
+            f"SmolVLA domain {chosen!r}: state mean/std lengths disagree.")
+
+    logger.info(
+        "SmolVLA norm stats: domain=%s (of %d: %s), action mean/std len=%d%s",
+        chosen, len(available), ", ".join(available), len(action["mean"]),
+        f", state mean/std len={len(state['mean'])}" if state
+        else ", no state stats -> state passed through unnormalized")
+    if state is None and state_domains and domain is not None:
+        logger.warning(
+            "smolvla: domain %r has no state stats (state domains: %s); "
+            "state will be passed through unnormalized.",
+            chosen, sorted(state_domains))
+    return {
+        "actions": action,
+        "state": state,
+        "domain": chosen,
+        "available_domains": available,
+    }

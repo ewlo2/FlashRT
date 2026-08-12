@@ -193,6 +193,9 @@ static void fvk_attention_fa2_fwd_bf16_causal_impl(
     float softmax_scale, int num_sms, cudaStream_t stream, bool short_tiles)
 {
     bool supported = false;
+#if defined(FA2_HAS_BF16) && defined(FA2_HAS_HDIM_64)
+    supported = supported || head_dim == 64;
+#endif
 #if defined(FA2_HAS_BF16) && defined(FA2_HAS_HDIM_128)
     supported = supported || head_dim == 128;
 #endif
@@ -221,6 +224,18 @@ static void fvk_attention_fa2_fwd_bf16_causal_impl(
                                           num_sms, seqlen_q, seqlen_k,
                                           head_dim, batch, num_heads_q);
     switch (head_dim) {
+#if defined(FA2_HAS_BF16) && defined(FA2_HAS_HDIM_64)
+        case 64:
+            // hdim64 has no split-KV instantiation (mirrors the non-causal
+            // wrapper's no-split rule for hdim64); the launch template
+            // ignores the accum pointers, so just clear them.
+            params.num_splits = 1;
+            params.softmax_lseaccum_ptr = nullptr;
+            params.oaccum_ptr = nullptr;
+            FLASH_NAMESPACE::run_mha_fwd_<
+                cutlass::bfloat16_t, 64, true>(params, stream);
+            return;
+#endif
 #if defined(FA2_HAS_BF16) && defined(FA2_HAS_HDIM_128)
         case 128:
             if (num_splits > 1) {

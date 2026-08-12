@@ -63,8 +63,10 @@ ACTION_DIM = 6
 
 def cos_sim(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Compute cosine similarity along the last dimension."""
-    a_flat = a.flatten()
-    b_flat = b.flatten()
+    # Accumulate in float64: fp16 sums over ~460K elements overflow
+    # 65504 → inf, which makes the similarity inf/inf = NaN.
+    a_flat = a.flatten().double()
+    b_flat = b.flatten().double()
     dot = (a_flat * b_flat).sum()
     norm_a = a_flat.norm()
     norm_b = b_flat.norm()

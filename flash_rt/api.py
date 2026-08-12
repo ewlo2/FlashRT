@@ -384,7 +384,8 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             after first load. Only affects JAX.
         config: model config name: "pi05", "pi0", "groot", "groot_n15", "groot_n17",
             "pi0fast", "motus", "dm05", "wan22_ti2v_5b", "cosmos3_video",
-            "cosmos3_edge", "xvla", "ltx25", "lawam".
+            "cosmos3_edge", "xvla", "ltx25", "lawam",
+            "smolvla".
             "xvla" is lerobot/xvla-libero on RTX SM120/SM121 (torch only;
             see ``xvla_precision``).
             "ltx25" is the LTX-2.5 22B distilled audio+video generator:
@@ -623,12 +624,13 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                       "pi0fast",
                       "motus", "wan22_ti2v_5b", "cosmos3_video",
                       "cosmos3_edge", "nexn2", "qwen36_moe", "spark_x25",
-                      "flint", "hyvla", "xvla", "ltx25", "dm05", "qwen3_4b", "lawam"):
+                      "flint", "hyvla", "xvla", "ltx25", "dm05", "qwen3_4b", "lawam",
+                      "smolvla"):
         raise ValueError(
             f"Unknown config: {config}. "
             f"Supported: pi05, groot, groot_n15, groot_n17, pi0, pi0fast, motus, "
             f"wan22_ti2v_5b, cosmos3_video, cosmos3_edge, nexn2, "
-            f"qwen36_moe, spark_x25, flint, hyvla, xvla, ltx25, dm05, qwen3_4b, lawam")
+            f"qwen36_moe, spark_x25, flint, hyvla, xvla, ltx25, dm05, qwen3_4b, lawam, smolvla")
     if framework not in ("torch", "jax", "jetson_pi"):
         raise ValueError(
             f"Unknown framework: {framework}. Supported: torch, jax, jetson_pi")
@@ -1197,6 +1199,11 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
     if (arch in ("amd_rdna3", "amd_rdna35", "amd_rdna4")
             and "action_dim" in sig.parameters and action_dim is not None):
         kwargs["action_dim"] = action_dim
+    if config == "smolvla" and num_views == 2:
+        # The API default (2 views) is wrong for SmolVLA, whose pipeline
+        # is hardwired to 3 cameras. Pass None so the frontend resolves
+        # the view count from the checkpoint's own config.
+        kwargs["num_views"] = None
     if "hardware" in sig.parameters:
         kwargs["hardware"] = arch
     if "use_fp8" in sig.parameters:
