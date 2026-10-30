@@ -168,6 +168,22 @@ minimum toolchain cannot compile it. On a CUDA-12.8-only machine, configure
 with `-DFLASHRT_ENABLE_QWEN3_FP8_PREFILL=OFF` (the Qwen3 prefill fast path
 self-gates at runtime; the VLA surface is unaffected).
 
+More SM120 groups now statically allocate >48 KB of shared memory, which only
+CUDA 13's `nvcc` accepts (12.8 and 12.9 reject it). To build the SM120 VLA
+modules on a CUDA 12.8 toolchain (e.g. a driver-570 machine that cannot run
+CUDA 13), also turn off the skinny NVFP4 family and the Motus kernels, skip the
+`sm_121` FA2 pass, and build only the shipped modules:
+
+```bash
+cmake -B build -S . -DGPU_ARCH=120 -DFLASHRT_SLIM_BUILD=ON \
+    -DFLASHRT_ENABLE_QWEN3_FP8_PREFILL=OFF -DFLASHRT_ENABLE_NVFP4_SKINNY=OFF \
+    -DFLASHRT_ENABLE_MOTUS=OFF -DFA2_ARCH_NATIVE_ONLY=ON
+cmake --build build -j --target flash_rt_kernels flash_rt_fa2
+```
+
+The BF16/FP8 VLA paths (e.g. SmolVLA) are unaffected; the Pi0.5 / GR00T NVFP4
+tiers and Motus then report unavailable.
+
 This option is a first step toward explicit build profiles. It is not yet a
 general `vla` / `llm` / `vlm` / `tts` / `video` profile system; it is a
 conservative opt-in compile-time reduction with tests covering the exported

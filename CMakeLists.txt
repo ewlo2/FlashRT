@@ -333,6 +333,13 @@ option(FLASHRT_ENABLE_SM120_DEV_KERNELS
 # corresponding bindings in csrc/bindings.cpp drop in lockstep with the sources
 # (a gated source whose binding stayed compiled would fail to link). See
 # scripts/build_inventory.py for the measured surface.
+# The skinny NVFP4 GEMM family (Pi0.5 / GR00T NVFP4 tiers) statically
+# allocates >48 KB of shared memory, which only CUDA 13's nvcc accepts.
+# FLASHRT_ENABLE_NVFP4_SKINNY=OFF drops the group and its
+# FLASHRT_NVFP4_SKINNY_SM120-guarded bindings so CUDA 12.8/12.9 toolchains
+# can still build the SM120 modules; the NVFP4 tiers then report unavailable.
+option(FLASHRT_ENABLE_NVFP4_SKINNY
+       "Build the SM120 skinny NVFP4 GEMM family (needs CUDA 13 nvcc)" ON)
 option(FLASHRT_SLIM_BUILD
        "Drop model/arch-specific kernels not needed by the target path" OFF)
 if(FLASHRT_SLIM_BUILD)
@@ -2348,11 +2355,15 @@ if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
   target_sources(flash_rt_kernels PRIVATE
     $<TARGET_OBJECTS:cutlass_nvfp4_w4a16_sm120_obj>
     $<TARGET_OBJECTS:sm120_nvfp4_ffn_obj>
-    $<TARGET_OBJECTS:nvfp4_skinny_sm120_obj>
     csrc/quantize/nvfp4_sf_reshape_sm120.cu)
   target_compile_definitions(flash_rt_kernels PRIVATE
-    ENABLE_CUTLASS_SM120_NVFP4_W4A16=1
-    FLASHRT_NVFP4_SKINNY_SM120=1)
+    ENABLE_CUTLASS_SM120_NVFP4_W4A16=1)
+  if(FLASHRT_ENABLE_NVFP4_SKINNY)
+    target_sources(flash_rt_kernels PRIVATE
+      $<TARGET_OBJECTS:nvfp4_skinny_sm120_obj>)
+    target_compile_definitions(flash_rt_kernels PRIVATE
+      FLASHRT_NVFP4_SKINNY_SM120=1)
+  endif()
   if(FLASHRT_BUILD_XVLA)
     # X-VLA model kernels and the additive opt-in shared entries.  The
     # existing shared symbols (common.cuh, act_bf16, dit_bf16, elementwise,
