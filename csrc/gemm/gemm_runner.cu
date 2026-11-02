@@ -74,6 +74,17 @@ GemmRunner::CachedGemm& GemmRunner::get_or_create_cached(GemmType type, int M, i
         CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(entry.B_desc, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
         CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&entry.D_desc, CUDA_R_16BF, M, N, N));
         CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(entry.D_desc, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
+    } else if (type == FP8_NN_DEV_FP16) {
+        // FP8 NN with FP16 output: same A/B layouts as FP8_NN_DEV.
+        CUBLAS_CHECK(cublasLtMatmulDescCreate(&entry.matmul_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(entry.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_N, sizeof(op_N)));
+        CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(entry.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_N, sizeof(op_N)));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&entry.A_desc, CUDA_R_8F_E4M3, M, K, K));
+        CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(entry.A_desc, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&entry.B_desc, CUDA_R_8F_E4M3, K, N, N));
+        CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(entry.B_desc, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
+        CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&entry.D_desc, CUDA_R_16F, M, N, N));
+        CUBLAS_CHECK(cublasLtMatrixLayoutSetAttribute(entry.D_desc, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_order, sizeof(row_order)));
     } else if (type == FP8_NT_DEV) {
         CUBLAS_CHECK(cublasLtMatmulDescCreate(&entry.matmul_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(entry.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_N, sizeof(op_N)));
@@ -233,6 +244,32 @@ void GemmRunner::autotune_fp8_nn_dev(void* A, void* B, void* D,
                                       int num_algos) {
     auto& entry = get_or_create_cached(FP8_NN_DEV, M, N, K);
     autotune_cached(entry, A, B, D, 1.0f, 0.0f, num_algos, d_scale_a, d_scale_b);
+}
+
+void GemmRunner::autotune_fp8_nn_dev_fp16(void* A, void* B, void* D,
+                                           int M, int N, int K,
+                                           float* d_scale_a, float* d_scale_b,
+                                           int num_algos) {
+    auto& entry = get_or_create_cached(FP8_NN_DEV_FP16, M, N, K);
+    autotune_cached(entry, A, B, D, 1.0f, 0.0f, num_algos, d_scale_a, d_scale_b);
+}
+
+// FP8 no-transpose with FP16 output: D_fp16 = A_fp8(M,K) @ B_fp8(K,N)
+void GemmRunner::fp8_nn_dev_fp16(void* A, void* B, void* D,
+                                  int M, int N, int K,
+                                  float* d_scale_a, float* d_scale_b,
+                                  cudaStream_t stream) {
+    auto& entry = get_or_create_cached(FP8_NN_DEV_FP16, M, N, K);
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(entry.matmul_desc,
+        CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_scale_a, sizeof(d_scale_a)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(entry.matmul_desc,
+        CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_scale_b, sizeof(d_scale_b)));
+
+    float alpha = 1.0f, beta = 0.0f;
+    CUBLAS_CHECK(cublasLtMatmul(handle_, entry.matmul_desc,
+        &alpha, A, entry.A_desc, B, entry.B_desc,
+        &beta, D, entry.D_desc, D, entry.D_desc,
+        &entry.algo, workspace_, workspace_size_, stream));
 }
 
 void GemmRunner::autotune_fp8_nt_dev(void* A, void* B, void* D,
@@ -725,6 +762,58 @@ void GemmRunner::bf16_nn_res(void* A, void* B, void* D,
         &entry.algo, workspace_, workspace_size_, stream));
 }
 
+// FP16 row-major GEMM plus per-column bias, using the transposed
+// column-major view so cuBLASLt's bias epilogue addresses D's columns.
+void GemmRunner::fp16_nn_bias(void* A, void* B, void* D, void* bias,
+                              int M, int N, int K, cudaStream_t stream) {
+    cublasLtMatmulDesc_t matmul_desc;
+    cublasLtMatrixLayout_t A_desc, B_desc, D_desc;
+
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&matmul_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    cublasOperation_t op_N = CUBLAS_OP_N;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_N, sizeof(op_N)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_N, sizeof(op_N)));
+    cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+    cudaDataType_t bias_type = CUDA_R_16F;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type)));
+
+    // column-major views: A' = B (N x K, ld N), B' = A (K x M, ld K), D' = D (N x M, ld N)
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&A_desc, CUDA_R_16F, N, K, N));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&B_desc, CUDA_R_16F, K, M, K));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&D_desc, CUDA_R_16F, N, M, N));
+
+    cublasLtMatmulPreference_t preference;
+    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&preference));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(preference,
+        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_size_, sizeof(workspace_size_)));
+
+    int returned_results = 0;
+    cublasLtMatmulHeuristicResult_t heuristics[8];
+    cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(handle_, matmul_desc,
+        A_desc, B_desc, D_desc, D_desc, preference, 8, heuristics, &returned_results);
+    cublasStatus_t st = CUBLAS_STATUS_NOT_SUPPORTED;
+    if (hs == CUBLAS_STATUS_SUCCESS) {
+        float alpha = 1.0f, beta = 0.0f;
+        for (int i = 0; i < returned_results; ++i) {
+            st = cublasLtMatmul(handle_, matmul_desc,
+                &alpha, B, A_desc, A, B_desc, &beta, D, D_desc, D, D_desc,
+                &heuristics[i].algo, workspace_, workspace_size_, stream);
+            if (st == CUBLAS_STATUS_SUCCESS) break;
+        }
+    }
+    cublasLtMatmulPreferenceDestroy(preference);
+    cublasLtMatrixLayoutDestroy(A_desc);
+    cublasLtMatrixLayoutDestroy(B_desc);
+    cublasLtMatrixLayoutDestroy(D_desc);
+    cublasLtMatmulDescDestroy(matmul_desc);
+    if (hs != CUBLAS_STATUS_SUCCESS || returned_results == 0)
+        throw std::runtime_error("cuBLASLt fp16_nn_bias: no algorithm found");
+    if (st != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("cuBLASLt fp16_nn_bias: matmul failed for every heuristic");
+}
+
 // ================================================================
 //  BF16 no-transpose with BIAS epilogue: D(M,N) = A(M,K) @ B(K,N) + bias(N)
 //  Uses cuBLASLt EPILOGUE_BIAS to fuse bias addition into GEMM.
@@ -785,6 +874,86 @@ void GemmRunner::bf16_nn_bias(void* A, void* B, void* D, void* bias,
     cublasLtMatrixLayoutDestroy(B_desc);
     cublasLtMatrixLayoutDestroy(D_desc);
     cublasLtMatmulDescDestroy(matmul_desc);
+}
+
+// ================================================================
+//  BF16 + BIAS epilogue over the (N,K) weight layout:
+//      D(M,N) = A(M,K) @ B(N,K)^T + bias(N)
+//
+//  bf16_nn_bias above asks cuBLASLt for row-order layouts with a BIAS
+//  epilogue. That combination returns CUBLAS_STATUS_NOT_SUPPORTED for a range
+//  of BF16 shapes on sm_120 -- callers elsewhere in this tree already work
+//  around it by falling back to a separate bias add (see
+//  flash_rt/models/motus/_linear_swap.py and
+//  flash_rt/models/lingbot/kernel_ops.py, which both document the same
+//  status), and the workaround costs an extra BF16 rounding on the sum. This
+//  entry reaches the same fused epilogue through column-major matrix views,
+//  the formulation fp16_nn_bias already uses: a row-major (M,N) buffer is a
+//  column-major (N,M) one, so the operands are issued in cuBLASLt's native
+//  order and D^T = B A^T is written directly.
+//
+//  Like fp16_nn_bias and unlike bf16_nn_bias, this walks the heuristic list
+//  until one actually launches, because a heuristic that reports success can
+//  still fail at matmul time on these shapes.
+void GemmRunner::bf16_nt_bias(void* A, void* B, void* D, void* bias,
+                              int M, int N, int K, cudaStream_t stream) {
+    if (M <= 0 || N <= 0 || K <= 0)
+        throw std::invalid_argument("cuBLASLt bf16_nt_bias: M, N and K must be positive");
+    if (!A || !B || !D || !bias)
+        throw std::invalid_argument("cuBLASLt bf16_nt_bias: A, B, D and bias must be non-null");
+    cublasLtMatmulDesc_t matmul_desc;
+    cublasLtMatrixLayout_t A_desc, B_desc, D_desc;
+
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&matmul_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    // A is the weight (N,K) seen transposed, B is the activation (M,K) seen as is
+    cublasOperation_t op_T = CUBLAS_OP_T, op_N = CUBLAS_OP_N;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_T, sizeof(op_T)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_N, sizeof(op_N)));
+    cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+    cudaDataType_t bias_type = CUDA_R_16BF;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type)));
+
+    // column-major views: A' = B (K x N, ld K), B' = A (K x M, ld K), D' = D (N x M, ld N)
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&A_desc, CUDA_R_16BF, K, N, K));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&B_desc, CUDA_R_16BF, K, M, K));
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&D_desc, CUDA_R_16BF, N, M, N));
+
+    cublasLtMatmulPreference_t preference;
+    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&preference));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(preference,
+        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_size_, sizeof(workspace_size_)));
+
+    // Preserve FP32 accumulation across split-K too: output-type or in-place
+    // reductions would round partial sums to BF16 before the bias epilogue.
+    uint32_t reduction_mask = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(preference,
+        CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &reduction_mask, sizeof(reduction_mask)));
+
+    int returned_results = 0;
+    cublasLtMatmulHeuristicResult_t heuristics[8];
+    cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(handle_, matmul_desc,
+        A_desc, B_desc, D_desc, D_desc, preference, 8, heuristics, &returned_results);
+    cublasStatus_t st = CUBLAS_STATUS_NOT_SUPPORTED;
+    if (hs == CUBLAS_STATUS_SUCCESS) {
+        float alpha = 1.0f, beta = 0.0f;
+        for (int i = 0; i < returned_results; ++i) {
+            st = cublasLtMatmul(handle_, matmul_desc,
+                &alpha, B, A_desc, A, B_desc, &beta, D, D_desc, D, D_desc,
+                &heuristics[i].algo, workspace_, workspace_size_, stream);
+            if (st == CUBLAS_STATUS_SUCCESS) break;
+        }
+    }
+    cublasLtMatmulPreferenceDestroy(preference);
+    cublasLtMatrixLayoutDestroy(A_desc);
+    cublasLtMatrixLayoutDestroy(B_desc);
+    cublasLtMatrixLayoutDestroy(D_desc);
+    cublasLtMatmulDescDestroy(matmul_desc);
+    if (hs != CUBLAS_STATUS_SUCCESS || returned_results == 0)
+        throw std::runtime_error("cuBLASLt bf16_nt_bias: no algorithm found");
+    if (st != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("cuBLASLt bf16_nt_bias: matmul failed for every heuristic");
 }
 
 // ================================================================

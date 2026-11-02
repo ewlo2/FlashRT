@@ -20,9 +20,9 @@ Architecture::
       │
       └── denoiser (10× Euler steps):
             noisy action (B, 50, 32)
-              → time_embed + action_in_proj → (B, 50, 720)
+              → action_in_proj, time-MLP (per-step sinusoidal) → (B, 50, 720)
               → 16× expert layers (alternating self/cross-attn to VLM KV, SwiGLU FFN)
-              → action_out_proj → velocity v_t (B, 50, 32)
+              → expert final norm → action_out_proj → velocity v_t (B, 50, 32)
               → Euler step: noise += dt * v_t
 
 All activations are BF16. The pipeline uses pointer-only interfaces via
@@ -48,6 +48,7 @@ VIS_NH = 12           # vision attention heads
 VIS_HD = 64           # head_dim = 768 / 12
 VIS_FFN = 3072        # vision FFN intermediate (4x hidden)
 VIS_PATCH = 16        # patch size
+VIS_GRID = 32         # patches per side: 512 / 16
 VIS_PATCH_FLAT = 768  # 3 * 16 * 16
 NUM_PATCHES = 1024    # (512 / 16) ** 2
 
@@ -93,9 +94,16 @@ EXP_QKV_SA_DIM = (EXP_NH + 2 * EXP_NKV) * EXP_HD  # (15 + 10) * 64 = 1600
 # ══════════════════════════════════════════════════════════════════════
 
 def _p(buf) -> int:
-    """Extract raw device pointer (int) from a CudaBuffer or int."""
+    """Extract raw device pointer (int) from a CudaBuffer, torch tensor, or int.
+
+    ``data_ptr()`` is used for tensors (honoring view offsets); plain
+    ``int()`` must not be used on a single-element CUDA tensor — it
+    copies the VALUE host-side instead of yielding a pointer.
+    """
     if hasattr(buf, 'ptr'):
         return buf.ptr.value
+    if hasattr(buf, 'data_ptr'):
+        return int(buf.data_ptr())
     return int(buf)
 
 
@@ -141,7 +149,10 @@ def vision_forward(gemm, fvk, bufs, weights, dims, stream=0, *,
     attn_ptrs = attn.get_ptrs()
 
     # ── A1: Patch embedding (im2col + GEMM + bias + pos embed) ──
-    fvk.patch_im2col(
+    # SmolVLM2 geometry: (nv, 3, 512, 512) bf16 NCHW → (nv*1024, 768)
+    # patches of 16×16×3, order (ph, pw, c) — matches the converter's
+    # patch_embedding_w permute (768, 3, 16, 16) -> (16, 16, 3, 768).
+    fvk.patch_im2col_bf16(
         _p(B['observation_images_normalized']),
         _p(B['vision_patches']),
         n_cam, stream)
@@ -173,7 +184,7 @@ def vision_forward(gemm, fvk, bufs, weights, dims, stream=0, *,
 
 def _vision_layer(gemm, fvk, B, W, dims, i, seq, stream,
                   attn_ptrs, attn, is_last=False):
-    """One SmolVLM2 vision layer (LayerNorm, self-attn, SwiGLU FFN)."""
+    """One SmolVLM2 vision layer (LayerNorm, self-attn, GELU FFN)."""
     # ── QKV GEMM ──
     gemm.bf16_nn(
         _p(B['vision_x_norm']), W['vision_attn_qkv_w'][i],
@@ -207,20 +218,25 @@ def _vision_layer(gemm, fvk, B, W, dims, i, seq, stream,
         _p(B['vision_x_norm']),
         seq, VIS_D, 1e-5, stream=stream)
 
-    # ── SwiGLU FFN ──
-    # gate+up merged GEMM
+    # ── GELU FFN (SigLIP fc1 → gelu_tanh → fc2) ──
+    # Plain MLP: fc1 GEMM writes a tightly-packed (seq, VIS_FFN) buffer
+    # (the converter stores fc1.t(), NOT a merged gate+up), gelu_inplace
+    # (PytorchGELUTanh formula) applies in place, and the down GEMM reads
+    # it with the correct row stride. cuBLASLt bias epilogues return
+    # CUBLAS_NOT_SUPPORTED for bf16 here (same note as lingbot/kernel_ops.py),
+    # so bias is a separate add.
     gemm.bf16_nn(
         _p(B['vision_x_norm']), W['vision_ffn_gate_up_w'][i],
         _p(B['vision_gate_merged']),
-        seq, 2 * VIS_FFN, VIS_D, stream=stream)
-    # silu(gate) * up
-    fvk.silu_mul_split_fp16(
-        _p(B['vision_gate_merged']),
-        _p(B['vision_hidden']),
+        seq, VIS_FFN, VIS_D, stream=stream)
+    fvk.add_bias_bf16(
+        _p(B['vision_gate_merged']), W['vision_ffn_gate_up_b'][i],
         seq, VIS_FFN, stream=stream)
+    fvk.gelu_inplace(
+        _p(B['vision_gate_merged']), seq * VIS_FFN, stream=stream)
     # down GEMM
     gemm.bf16_nn(
-        _p(B['vision_hidden']), W['vision_ffn_down_w'][i],
+        _p(B['vision_gate_merged']), W['vision_ffn_down_w'][i],
         _p(B['vision_x_norm']),
         seq, VIS_D, VIS_FFN, stream=stream)
 
@@ -271,10 +287,10 @@ def connector_forward(gemm, fvk, bufs, weights, dims, stream=0):
     # Rearranges from (n_cam * 1024, VIS_D) to (n_cam * 64, PIXEL_SHUFFLE_DIM).
     # The pixel_unshuffle kernel groups 4x4=16 adjacent patches into one
     # output token, concatenating their VIS_D-dim features.
-    fvk.pixel_unshuffle(
+    fvk.pixel_unshuffle_bf16(
         _p(B['vision_x_norm']),
         _p(B['connector_shuffled']),
-        n_cam, VIS_PATCH, VIS_PATCH,  # 32x32 spatial grid
+        n_cam, VIS_GRID, VIS_GRID,    # 32x32 spatial grid
         VIS_D, 4, stream=stream)      # scale_factor=4
 
     # ── B3: Modality projection Linear(12288 → 960) ──
@@ -284,6 +300,13 @@ def connector_forward(gemm, fvk, bufs, weights, dims, stream=0):
         W['connector_proj_w'],
         _p(B['img_tokens']),
         n_tokens, VLM_D, PIXEL_SHUFFLE_DIM, stream=stream)
+
+    # ── B4: Normalize image embeddings (reference ``embed_prefix``) ──
+    # ``img_emb *= sqrt(img_emb_dim)`` — the reference scales the connector
+    # output by sqrt(960) right after embed_image; lang embeds get the same
+    # scaling in the frontend's ``_embed_prompt``.
+    fvk.scale_bf16(
+        _p(B['img_tokens']), n_tokens * VLM_D, 960.0 ** 0.5, stream)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -299,29 +322,38 @@ def prefix_assembly(fvk, bufs, weights, dims, stream=0):
       - Writing the projected state embedding into ``bufs['state_embeds']``
         ``(1, VLM_D)`` bf16 (projected from raw state via nn.Linear(32, 960)).
 
-    Output: ``bufs['prefix_x']`` ``(241, 960)`` bf16.
+    The prefix is COMPACTED to the real rows only — ``[img 192 | lang P |
+    state]`` — because the reference mask excludes padded language rows
+    from every attention: ``dims['lang_len']`` is the real prompt length
+    and the state token sits at row 192+P (= the reference's position
+    ``sum(pad_masks) - 1``). Output: ``bufs['prefix_x']`` ``(193+P, 960)``
+    bf16 with the state row at index 192+P.
     """
     B = bufs
     seq_img = S_IMG    # 192
-    seq_lang = S_LANG  # 48
-    seq_tot = S_PREFIX  # 241
+    seq_lang = dims.get('lang_len', S_LANG)  # P — real prompt tokens only
+    seq_tot = seq_img + seq_lang + S_STATE   # 193 + P
+
+    # gpu_copy(dst, src, nbytes, stream) — dst first, matching the binding
+    # (``csrc/bindings.cpp``) and every other pipeline.
 
     # Copy img_tokens to prefix_x[0:192]
     fvk.gpu_copy(
-        _p(B['img_tokens']),
         _p(B['prefix_x']),
+        _p(B['img_tokens']),
         seq_img * VLM_D * 2, stream)
 
-    # Copy lang embeddings to prefix_x[192:240]
+    # Copy lang embeddings to prefix_x[192:192+P]
     fvk.gpu_copy(
-        _p(B['lang_embeds']),
         _p(B['prefix_x']) + seq_img * VLM_D * 2,
+        _p(B['lang_embeds']),
         seq_lang * VLM_D * 2, stream)
 
-    # Copy projected state to prefix_x[240:241]
+    # Copy projected state to prefix_x[192+P] (reference position 192+P;
+    # rows 192+P..239 are masked padding and never exist in this layout)
     fvk.gpu_copy(
-        _p(B['state_embeds']),
         _p(B['prefix_x']) + (seq_img + seq_lang) * VLM_D * 2,
+        _p(B['state_embeds']),
         S_STATE * VLM_D * 2, stream)
 
 
@@ -334,23 +366,33 @@ def vlm_encoder_forward(gemm, fvk, bufs, weights, dims, stream=0, *,
     """Run the 16-layer SmolVLM2 backbone over the prefix.
 
     Input:  ``bufs['prefix_x']`` ``(241, 960)`` bf16
-    Output: VLM hidden states are stored in ``bufs['vlm_x']`` and the KV
-            cache is written into the attention backend's VLM cache.
+    Output: Final-normed hidden states in ``bufs['vlm_x_norm']`` (the
+            reference applies ``models[i].norm`` to the prefix stream); the
+            KV cache is written into the attention backend's VLM cache.
     """
     seq = dims.get('prefix_len', S_PREFIX)
     B = bufs
     W = weights
     attn_ptrs = attn.get_ptrs()
 
-    # Copy prefix into vlm residual stream
+    # Copy prefix into vlm residual stream (gpu_copy: dst, src)
     fvk.gpu_copy(
-        _p(B['prefix_x']),
         _p(B['vlm_x']),
+        _p(B['prefix_x']),
         seq * VLM_D * 2, stream)
 
     for i in range(VLM_L):
         _vlm_layer(gemm, fvk, B, W, dims, i, seq, stream,
                    attn_ptrs, attn)
+
+    # Final RMSNorm (``text_model.norm``) — the reference z is the output of
+    # the VLM's final norm over the prefix stream, and the frontend extracts
+    # z from ``vlm_x_norm``.
+    fvk.rms_norm(
+        _p(B['vlm_x']),
+        W['vlm_final_norm_w'],
+        _p(B['vlm_x_norm']),
+        seq, VLM_D, 1e-5, stream=stream)
 
 
 def _vlm_layer(gemm, fvk, B, W, dims, i, seq, stream,
@@ -401,16 +443,29 @@ def _vlm_layer(gemm, fvk, B, W, dims, i, seq, stream,
         _p(B['vlm_x_norm']),
         seq, VLM_D, 1e-5, stream=stream)
 
-    # ── D6: SwiGLU FFN (merged gate+up) ──
+    # ── D6: SwiGLU FFN ──
+    # silu_mul_qwen36_bf16 reads flat contiguous gate/up halves, which a
+    # single merged (seq, 2FFN) gemm output does not provide for seq > 1
+    # (halves are strided per row — that convention is seq=1-only). Emit
+    # gate/up as two gemms into flat halves of the merged buffer, matching
+    # the pi05 multi-row convention; the converter stores gate/up as
+    # separate (K, N) weights.
     gemm.bf16_nn(
         _p(B['vlm_x_norm']),
-        W['vlm_ffn_gate_up_w'][i],
+        W['vlm_ffn_gate_w'][i],
         _p(B['vlm_gate_merged']),
-        seq, 2 * VLM_FFN, VLM_D, stream=stream)
-    fvk.silu_mul_split_fp16(
+        seq, VLM_FFN, VLM_D, stream=stream)
+    gemm.bf16_nn(
+        _p(B['vlm_x_norm']),
+        W['vlm_ffn_up_w'][i],
+        _p(B['vlm_gate_merged']) + 2 * seq * VLM_FFN,
+        seq, VLM_FFN, VLM_D, stream=stream)
+    # silu(gate) * up — up half at byte offset 2*seq*VLM_FFN
+    fvk.silu_mul_qwen36_bf16(
         _p(B['vlm_gate_merged']),
+        _p(B['vlm_gate_merged']) + 2 * seq * VLM_FFN,
         _p(B['vlm_hidden']),
-        seq, VLM_FFN, stream=stream)
+        seq * VLM_FFN, stream=stream)
     gemm.bf16_nn(
         _p(B['vlm_hidden']),
         W['vlm_ffn_down_proj_w'][i],
@@ -431,16 +486,18 @@ def expert_layer_forward(gemm, fvk, bufs, weights, dims, li, stream=0, *,
                           attn=None):
     """Single expert layer.
 
-    Even ``li`` (0, 2, 4, …): **cross-attention** to VLM KV cache.
+    Odd ``li`` (1, 3, 5, …): **cross-attention** to VLM KV cache.
         Q projects from expert hidden; K/V are read from VLM layer-``li`` KV
         cache and projected through the expert's own k_proj / v_proj adapters.
 
-    Odd ``li`` (1, 3, 5, …): **self-attention** within the expert latent
-        space with RoPE.
+    Even ``li`` (0, 2, 4, …): **self-attention** within the expert latent
+        space with RoPE (suffix positions 193+P..242+P, the reference's
+        ``prefix_offsets + cumsum - 1``), K/V = VLM layer-``li`` prefix
+        cache (already RoPE'd at 0..192+P) + expert suffix K/V.
 
     Both paths: RMSNorm → attn → residual → RMSNorm → SwiGLU FFN → residual.
     """
-    is_ca = (li % 2 == 0)  # even = cross-attention
+    is_ca = (li % 2 == 1)  # odd = cross-attention (reference parity)
     chunk = dims.get('chunk_size', CHUNK_SIZE)
     prefix = dims.get('prefix_len', S_PREFIX)
     exp_q_dim = EXP_Q_DIM   # 960
@@ -466,12 +523,24 @@ def expert_layer_forward(gemm, fvk, bufs, weights, dims, li, stream=0, *,
             _p(B['expert_Q']),
             chunk, exp_q_dim, EXP_D, stream=stream)
 
+        # Q RoPE at positions 0..49 — the reference re-bases the suffix
+        # position ids to zero for cross-attention
+        # (``expert_position_id - min`` in forward_cross_attn_layer).
+        # rope_apply also writes K; route it to a dedicated scratch.
+        fvk.rope_apply(
+            _p(B['expert_rope']),
+            _p(B['expert_Q']),
+            _p(B['expert_rope_scratch']),
+            chunk, EXP_NH, EXP_HD, stream=stream)
+
         # VLM K/V from layer li — each VLM layer's KV has dim VLM_NKV*VLM_HD
         vlm_k_ptr, vlm_v_ptr = _vlm_kv_ptrs(attn_ptrs, li, offset_tokens=0)
         # Expert K/V cache destination at layer li
         exp_k_ptr, exp_v_ptr = _exp_kv_ptrs(attn_ptrs, li, offset_tokens=0)
 
-        # K projection: VLM KV (prefix, VLM_NKV*HD) → (prefix, EXP_KV_DIM)
+        # K projection: VLM KV (prefix, VLM_NKV*HD) → (prefix, EXP_KV_DIM).
+        # No RoPE on K — the VLM cache is already RoPE'd at 0..192+P and
+        # the reference applies no additional rope to the cross K.
         gemm.bf16_nn(
             vlm_k_ptr,
             W['expert_attn_k_proj_w'][li],
@@ -484,20 +553,32 @@ def expert_layer_forward(gemm, fvk, bufs, weights, dims, li, stream=0, *,
             exp_v_ptr,
             prefix, exp_kv_dim, VLM_NKV * VLM_HD, stream=stream)
 
-        # Copy Q to attention backend's expert Q slot
+        # Copy Q to attention backend's expert Q slot (gpu_copy: dst, src)
         q_layer_stride = attn_ptrs.get('expert_q_layer_stride_bytes',
                                        chunk * exp_q_dim * 2)
         fvk.gpu_copy(
-            _p(B['expert_Q']),
             attn_ptrs['expert_Q'] + li * q_layer_stride,
+            _p(B['expert_Q']),
             chunk * exp_q_dim * 2, stream)
 
-        # Run cross-attention (Q from expert, K/V from projected VLM cache)
+        # Run cross-attention (Q from expert, K/V from projected VLM cache).
+        # Mask: suffix rows attend all prefix cols (full bidirectional) —
+        # plain non-causal FA2 with kv = prefix only.
         o_ptr = attn.run("expert", li, q_seq=chunk,
                          kv_seq=prefix, stream=stream)
 
     else:
         # ── E2-SA: Self-attention with RoPE ──
+
+        # Prefix K/V come from VLM layer-``li``'s own projections over the
+        # prefix (RoPE'd at 0..240) — the reference caches exactly these in
+        # the prefix pass and cats them under the suffix K/V. Copy the VLM
+        # cache rows into the expert K/V slot first.
+        vlm_k_ptr, vlm_v_ptr = _vlm_kv_ptrs(attn_ptrs, li, offset_tokens=0)
+        exp_k_ptr, exp_v_ptr = _exp_kv_ptrs(attn_ptrs, li, offset_tokens=0)
+        kv_bytes = prefix * EXP_NKV * EXP_HD * 2
+        fvk.gpu_copy(exp_k_ptr, vlm_k_ptr, kv_bytes, stream)
+        fvk.gpu_copy(exp_v_ptr, vlm_v_ptr, kv_bytes, stream)
 
         # Merged QKV GEMM
         gemm.bf16_nn(
@@ -506,19 +587,29 @@ def expert_layer_forward(gemm, fvk, bufs, weights, dims, li, stream=0, *,
             _p(B['expert_QKV']),
             chunk, EXP_QKV_SA_DIM, EXP_D, stream=stream)
 
-        # Split QKV with RoPE, write to expert KV cache
-        exp_k_ptr, exp_v_ptr = _exp_kv_ptrs(attn_ptrs, li, offset_tokens=0)
+        # Split QKV with RoPE at suffix positions 193+P..242+P, write K/V
+        # at rows 193+P..242+P (after the copied prefix rows). The devpos
+        # kernel writes Q at rows 0..seq and K/V at rows devpos[0]+row; the
+        # rope table pointer (expert_rope_sa, refreshed per prompt length)
+        # is offset to row 193+P so rope_base = row 0..49 maps to the
+        # reference's global suffix positions.
         q_layer_stride = attn_ptrs.get('expert_q_layer_stride_bytes',
                                        chunk * exp_q_dim * 2)
-        fvk.qkv_split_rope(
+        fvk.qkv_split_rope_devpos(
             _p(B['expert_QKV']),
-            _p(B['expert_rope']),
+            _p(B['expert_rope_sa']),
             attn_ptrs['expert_Q'] + li * q_layer_stride,
             exp_k_ptr, exp_v_ptr,
+            _p(B['expert_kv_offset']),
             chunk, exp_q_dim, exp_kv_dim, exp_kv_dim, EXP_HD, stream=stream)
 
-        # Run self-attention
-        o_ptr = attn.run("expert", li, q_seq=chunk, stream=stream)
+        # Run self-attention over the full K/V (prefix + suffix).
+        # FA2 causal with seqlen_q=50 < seqlen_k=291 implements exactly the
+        # reference mask — suffix rows attend all 241 prefix cols (causal
+        # diagonal offset) + causal suffix — via mask.h's
+        # ``col_idx_limit_right = row + 1 + seqlen_k - seqlen_q``.
+        o_ptr = attn.run("expert", li, q_seq=chunk,
+                         kv_seq=prefix + chunk, causal=True, stream=stream)
 
     # ── E3: O projection (EXP_Q_DIM → EXP_D) ──
     gemm.bf16_nn(
@@ -538,15 +629,25 @@ def expert_layer_forward(gemm, fvk, bufs, weights, dims, li, stream=0, *,
         chunk, EXP_D, 1e-5, stream=stream)
 
     # ── E5: SwiGLU FFN ──
+    # Same flat-block convention as the VLM FFN (D6): silu_mul reads flat
+    # contiguous halves, so gate/up are two gemms into flat halves of the
+    # merged buffer; converter stores gate/up as separate (K, N) weights.
     gemm.bf16_nn(
         _p(B['expert_x_norm']),
-        W['expert_ffn_gate_up_w'][li],
+        W['expert_ffn_gate_w'][li],
         _p(B['expert_gate_merged']),
-        chunk, 2 * EXP_FFN, EXP_D, stream=stream)
-    fvk.silu_mul_split_fp16(
+        chunk, EXP_FFN, EXP_D, stream=stream)
+    gemm.bf16_nn(
+        _p(B['expert_x_norm']),
+        W['expert_ffn_up_w'][li],
+        _p(B['expert_gate_merged']) + 2 * chunk * EXP_FFN,
+        chunk, EXP_FFN, EXP_D, stream=stream)
+    # silu(gate) * up (up half at byte offset 2*chunk*EXP_FFN)
+    fvk.silu_mul_qwen36_bf16(
         _p(B['expert_gate_merged']),
+        _p(B['expert_gate_merged']) + 2 * chunk * EXP_FFN,
         _p(B['expert_hidden']),
-        chunk, EXP_FFN, stream=stream)
+        chunk * EXP_FFN, stream=stream)
     gemm.bf16_nn(
         _p(B['expert_hidden']),
         W['expert_ffn_down_proj_w'][li],
@@ -564,21 +665,25 @@ def expert_layer_forward(gemm, fvk, bufs, weights, dims, li, stream=0, *,
 # ──────────────────────────────────────────────────────────────────────
 
 def denoiser_step(gemm, fvk, bufs, weights, dims, stream=0, *,
-                   attn=None):
+                  attn=None, step=0):
     """Single flow-matching denoising step.
 
     Input/Output: ``bufs['diffusion_noise']`` ``(1, chunk_size, 32)`` bf16
         — read as noisy action, overwritten with ``noise + dt * v_t``.
 
-    Steps:
-        1. Embed noisy action + timestep → (chunk, EXP_D)
-        2. Run 16 expert layers
-        3. Action out projection (EXP_D → 32)
-        4. Euler update: noise += dt * v_t
+    Steps (mirrors the reference ``denoise_step`` for one timestep):
+        1. action_in_proj(noise) + bias → (chunk, EXP_D)
+        2. time-MLP over cat(action_emb, time_emb[step]) → (chunk, EXP_D)
+        3. Run 16 expert layers
+        4. Expert final RMSNorm
+        5. Action out projection (EXP_D → 32) + bias
+        6. Euler update: noise += dt * v_t
 
-    The timestep is read from ``bufs['timestep']`` (scalar bf16) and the
-    scalar ``dt = -1/NUM_STEPS`` is baked in via a pre-scaled output weight
-    (the frontend pre-multiplies ``action_out_proj_w`` by ``-1/num_steps``).
+    ``step`` selects the per-step sinusoidal timestep embedding —
+    ``bufs['timestep_emb']`` holds all ``num_steps`` rows, precomputed by
+    the frontend. The scalar ``dt = -1/NUM_STEPS`` is baked in via a
+    pre-scaled output weight (the frontend pre-multiplies
+    ``action_out_proj_w`` by ``-1/num_steps``).
     """
     chunk = dims.get('chunk_size', CHUNK_SIZE)
     B = bufs
@@ -595,21 +700,62 @@ def denoiser_step(gemm, fvk, bufs, weights, dims, stream=0, *,
         W['action_in_proj_b'],
         chunk, EXP_D, stream=stream)
 
-    # ── F2: Add timestep embedding ──
-    # timestep_emb is a (chunk, EXP_D) BF16 buffer pre-computed by the
-    # frontend using sinusoidal encoding and an MLP.
-    fvk.residual_add(
+    # ── F2: Time-MLP over cat(action_emb, time_emb[step]) ──
+    # Reference embed_suffix: cat([action_in_proj(noise), time_emb]) →
+    # time_mlp_in → silu → time_mlp_out. The step-th timestep embedding
+    # lives at row ``step`` of the frontend's (num_steps, chunk, EXP_D)
+    # buffer.
+    #
+    # The K-side cat cannot be materialized with a flat device copy: the
+    # layout is per-row [action(720) | time(720)], so assemble it as two
+    # GEMMs instead — time_mlp_in_w (1440, 720) is the transposed linear
+    # weight whose row blocks 0..719 and 720..1439 weight the action and
+    # time halves respectively (y = action@Wa + time@Wt + b).
+    step_bytes = step * chunk * EXP_D * 2
+    gemm.bf16_nn(
         _p(B['expert_x']),
-        _p(B['timestep_emb']),
+        W['time_mlp_in_w'],
+        _p(B['action_time_mlp_out']),
+        chunk, EXP_D, EXP_D, stream=stream)
+    gemm.bf16_nn(
+        _p(B['timestep_emb']) + step_bytes,
+        W['time_mlp_in_w'] + EXP_D * EXP_D * 2,
+        _p(B['action_cat']),
+        chunk, EXP_D, EXP_D, stream=stream)
+    fvk.residual_add(
+        _p(B['action_time_mlp_out']),
+        _p(B['action_cat']),
         chunk * EXP_D, stream=stream)
+    # silu(a + b) with b pre-broadcast to (chunk, EXP_D) at capture time
+    fvk.fused_add_silu_bf16(
+        _p(B['action_time_mlp_out']),
+        _p(B['time_mlp_in_b_broadcast']),
+        chunk * EXP_D, stream=stream)
+    gemm.bf16_nn(
+        _p(B['action_time_mlp_out']),
+        W['time_mlp_out_w'],
+        _p(B['expert_x']),
+        chunk, EXP_D, EXP_D, stream=stream)
+    fvk.add_bias_bf16(
+        _p(B['expert_x']),
+        W['time_mlp_out_b'],
+        chunk, EXP_D, stream=stream)
 
     # ── F3: 16 expert layers ──
     for li in range(EXP_L):
         expert_layer_forward(gemm, fvk, B, W, dims, li, stream, attn=attn)
 
-    # ── F4: Action output projection (EXP_D → 32) ──
-    gemm.bf16_nn(
+    # ── F4: Expert final RMSNorm (reference ``lm_expert.norm``) ──
+    # The reference norms the suffix stream before the action out head.
+    fvk.rms_norm(
         _p(B['expert_x']),
+        W['expert_final_norm_w'],
+        _p(B['expert_x_norm']),
+        chunk, EXP_D, 1e-5, stream=stream)
+
+    # ── F5: Action output projection (EXP_D → 32) ──
+    gemm.bf16_nn(
+        _p(B['expert_x_norm']),
         W['action_out_proj_w'],
         _p(B['action_velocity']),
         chunk, MAX_ACTION_DIM, EXP_D, stream=stream)
@@ -618,7 +764,7 @@ def denoiser_step(gemm, fvk, bufs, weights, dims, stream=0, *,
         W['action_out_proj_b'],
         chunk, MAX_ACTION_DIM, stream=stream)
 
-    # ── F5: Euler step: noise += velocity (velocity is pre-scaled by -1/N) ──
+    # ── F6: Euler step: noise += velocity (velocity is pre-scaled by -1/N) ──
     fvk.residual_add(
         _p(B['diffusion_noise']),
         _p(B['action_velocity']),
@@ -642,51 +788,63 @@ class SmolvlaPipeline:
         dims:     Dict of dimension overrides (e.g. ``{'num_cameras': 3}``).
         use_fp8:  Enable FP8 E4M3 quantization for large GEMMs.
 
-    Weight schema (all pointers to BF16 device memory unless noted):
+    Weight schema (all pointers to BF16 device memory unless noted).
+    Every linear weight is stored in **GEMM ``B`` layout ``(K, N)``**
+    (row-major, no transpose — matches ``gemm.bf16_nn``), i.e. the
+    transpose of the PyTorch ``(out, in)`` convention. The converter
+    (``convert_smolvla_safetensors``) produces this layout directly.
 
     **Vision (12 layers indexed ``[0..11]``):**
-        vision_patch_embedding_w     ``(768, 768)``
+        vision_patch_embedding_w     ``(16, 16, 3, 768)`` patch im2col order
         vision_patch_embedding_b     ``(768,)``
         vision_pre_attn_norm_w[L]    ``(768,)`` LayerNorm weight
         vision_pre_attn_norm_b[L]    ``(768,)`` LayerNorm bias
-        vision_attn_qkv_w[L]         ``(2304, 768)``  merged QKV
+        vision_attn_qkv_w[L]         ``(768, 2304)``  merged QKV
         vision_attn_qkv_b[L]         ``(2304,)``
         vision_attn_o_w[L]           ``(768, 768)``
         vision_attn_o_b[L]           ``(768,)``
         vision_pre_ffn_norm_w[L]     ``(768,)``
         vision_pre_ffn_norm_b[L]     ``(768,)``
-        vision_ffn_gate_up_w[L]      ``(6144, 768)`` merged gate+up (2*3072)
-        vision_ffn_down_w[L]         ``(768, 3072)``
+        vision_ffn_gate_up_w[L]      ``(768, 6144)`` merged gate+up (2*3072)
+        vision_ffn_down_w[L]         ``(3072, 768)``
         vision_ffn_down_b[L]         ``(768,)``
         vision_final_norm_w          ``(768,)``
         vision_final_norm_b          ``(768,)``
 
     **Connector:**
-        connector_proj_w             ``(960, 12288)``
+        connector_proj_w             ``(12288, 960)``  (no bias)
 
     **VLM backbone (16 layers indexed ``[0..15]``):**
         vlm_pre_attn_norm_w[L]       ``(960,)`` RMSNorm weight
-        vlm_attn_qkv_w[L]            ``(1600, 960)``  merged QKV (15+5+5)*64
+        vlm_attn_qkv_w[L]            ``(960, 1600)``  merged QKV (15+5+5)*64
         vlm_attn_o_proj_w[L]         ``(960, 960)``
         vlm_pre_ffn_norm_w[L]        ``(960,)``
-        vlm_ffn_gate_up_w[L]         ``(5120, 960)`` merged gate+up
-        vlm_ffn_down_proj_w[L]       ``(960, 2560)``
+        vlm_ffn_gate_w[L]            ``(960, 2560)`` separate gate (K, N)
+        vlm_ffn_up_w[L]              ``(960, 2560)`` separate up (K, N)
+        vlm_ffn_down_proj_w[L]       ``(2560, 960)``
+        vlm_final_norm_w             ``(960,)``
 
-    **Expert (16 layers):**
+    **Expert (16 layers, alternating SA/CA — odd = cross-attention):**
         expert_pre_attn_norm_w[L]    ``(720,)``
-        expert_attn_qkv_w[odd]       ``(1600, 720)`` merged QKV for SA
-        expert_attn_q_proj_w[even]   ``(960, 720)`` Q-only for CA
-        expert_attn_k_proj_w[even]   ``(320, 320)`` VLM KV → expert K
-        expert_attn_v_proj_w[even]   ``(320, 320)`` VLM KV → expert V
-        expert_attn_o_proj_w[L]      ``(720, 960)``
+        expert_attn_qkv_w[even]      ``(720, 1600)`` merged QKV for SA
+        expert_attn_q_proj_w[odd]    ``(720, 960)`` Q-only for CA
+        expert_attn_k_proj_w[odd]    ``(320, 320)`` VLM KV → expert K
+        expert_attn_v_proj_w[odd]    ``(320, 320)`` VLM KV → expert V
+        expert_attn_o_proj_w[L]      ``(960, 720)``
         expert_pre_ffn_norm_w[L]     ``(720,)``
-        expert_ffn_gate_up_w[L]      ``(4096, 720)`` merged gate+up
-        expert_ffn_down_proj_w[L]    ``(720, 2048)``
+        expert_ffn_gate_w[L]         ``(720, 2048)`` separate gate (K, N)
+        expert_ffn_up_w[L]           ``(720, 2048)`` separate up (K, N)
+        expert_ffn_down_proj_w[L]    ``(2048, 720)``
+        expert_final_norm_w          ``(720,)``
 
     **Denoiser:**
-        action_in_proj_w             ``(720, 32)``
+        action_in_proj_w             ``(32, 720)``
         action_in_proj_b             ``(720,)``
-        action_out_proj_w            ``(32, 720)``
+        time_mlp_in_w                ``(1440, 720)``  time-MLP first layer
+        time_mlp_in_b                ``(720,)``       (pre-broadcast at capture)
+        time_mlp_out_w               ``(720, 720)``   time-MLP second layer
+        time_mlp_out_b               ``(720,)``
+        action_out_proj_w            ``(720, 32)``  (pre-scaled by -1/num_steps)
         action_out_proj_b            ``(32,)``
     """
 
@@ -708,7 +866,12 @@ class SmolvlaPipeline:
 
         The frontend must also have pre-computed:
             - ``bufs['vlm_rope']``     RoPE cos/sin for the prefix length
-            - ``bufs['expert_rope']``  RoPE cos/sin for the chunk positions
+            - ``bufs['expert_rope']``  RoPE cos/sin for cross-attn (0..49)
+            - ``bufs['expert_rope_sa']``  expert_rope view at row 193+P (SA;
+              the frontend refreshes it per prompt length)
+            - ``bufs['expert_kv_offset']``  int32 device [193+P] (SA devpos,
+              refreshed per prompt length)
+            - ``bufs['time_mlp_in_b_broadcast']``  time-MLP input bias (chunk, 720)
             - ``bufs['vision_position_embedding']``  expanded pos embeds
 
         After forward, ``bufs['diffusion_noise']`` contains the denoised action.
@@ -726,8 +889,8 @@ class SmolvlaPipeline:
         vlm_encoder_forward(gemm, fvk, B, W, D, stream, attn=attn)
 
         num_steps = D.get('num_steps', NUM_STEPS)
-        for _ in range(num_steps):
-            denoiser_step(gemm, fvk, B, W, D, stream, attn=attn)
+        for step in range(num_steps):
+            denoiser_step(gemm, fvk, B, W, D, stream, attn=attn, step=step)
 
         return _p(B['diffusion_noise'])
 

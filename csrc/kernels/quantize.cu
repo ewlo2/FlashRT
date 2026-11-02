@@ -6,6 +6,8 @@
 
 #include "quantize.cuh"
 #include "common.cuh"
+#include "norm.cuh"
+#include "activation.cuh"
 
 
 // ── FP8 Quantize ──
@@ -343,98 +345,10 @@ void quantize_fp8_device_fp16(const __half* input, __nv_fp8_e4m3* output,
 //  UE4M3 (unsigned E4M3): scale factor per 16-element block
 // ================================================================
 
-// FP4 E2M1 value table (magnitude only, 3 bits):
-//   0b000 = 0.0   (E=0, M=0)
-//   0b001 = 0.5   (E=0, M=1, subnormal)
-//   0b010 = 1.0   (E=1, M=0)
-//   0b011 = 1.5   (E=1, M=1)
-//   0b100 = 2.0   (E=2, M=0)
-//   0b101 = 3.0   (E=2, M=1)
-//   0b110 = 4.0   (E=3, M=0)
-//   0b111 = 6.0   (E=3, M=1)
-
-__device__ __forceinline__ uint8_t float_to_fp4_e2m1(float v) {
-    uint8_t sign = (v < 0.0f) ? 0x8u : 0x0u;
-    float a = fabsf(v);
-    uint8_t mag;
-    if      (a < 0.25f)  mag = 0;  // -> 0.0
-    else if (a < 0.75f)  mag = 1;  // -> 0.5
-    else if (a < 1.25f)  mag = 2;  // -> 1.0
-    else if (a < 1.75f)  mag = 3;  // -> 1.5
-    else if (a < 2.5f)   mag = 4;  // -> 2.0
-    else if (a < 3.5f)   mag = 5;  // -> 3.0
-    else if (a < 5.0f)   mag = 6;  // -> 4.0
-    else                 mag = 7;  // -> 6.0
-    return sign | mag;
-}
-
-// Branchless equivalent of float_to_fp4_e2m1 — bit-identical, but the 8-way
-// if-else (which diverges across a warp and serializes) becomes a sum of
-// threshold comparisons (predicated, no divergence). Used by the prefetch _v2
-// quant/norm kernels where the encode is the hot per-element op.
-__device__ __forceinline__ uint8_t float_to_fp4_e2m1_branchless(float v) {
-    float a = fabsf(v);
-    uint8_t sign = (v < 0.0f) ? 0x8u : 0x0u;
-    uint8_t mag = (uint8_t)((a >= 0.25f) + (a >= 0.75f) + (a >= 1.25f)
-                          + (a >= 1.75f) + (a >= 2.5f)  + (a >= 3.5f)
-                          + (a >= 5.0f));
-    return sign | mag;
-}
-
-__device__ __forceinline__ float fp4_e2m1_to_float(uint8_t v) {
-    float mag;
-    switch (v & 0x7u) {
-        case 0: mag = 0.0f; break;
-        case 1: mag = 0.5f; break;
-        case 2: mag = 1.0f; break;
-        case 3: mag = 1.5f; break;
-        case 4: mag = 2.0f; break;
-        case 5: mag = 3.0f; break;
-        case 6: mag = 4.0f; break;
-        default: mag = 6.0f; break;
-    }
-    return (v & 0x8u) ? -mag : mag;
-}
-
-// Convert float to UE4M3 (unsigned, 4-bit exponent, 3-bit mantissa)
-// Rounds UP (ceil) so that scale >= true_amax / 6.0 (avoids FP4 overflow)
-// UE4M3: bias=7, normal = 2^(E-7) * (1 + M/8), subnormal = 2^(-6) * M/8
-// Range: [~0.002, 240]
-__device__ __forceinline__ uint8_t float_to_ue4m3_ceil(float v) {
-    if (v <= 0.0f) return 0;
-    if (v > 240.0f) return 0xFE;  // max finite: E=14, M=7 -> 2^7 * 1.875 = 240
-
-    uint32_t bits = __float_as_uint(v);
-    int float_exp = ((bits >> 23) & 0xFF) - 127;  // unbiased float exponent
-    uint32_t frac = bits & 0x7FFFFF;               // 23-bit float mantissa
-
-    int ue_exp = float_exp + 7;  // UE4M3 bias = 7
-
-    if (ue_exp <= 0) {
-        // Subnormal in UE4M3: value = 2^(-6) * M/8
-        float scaled = v * 512.0f;  // v / (2^(-6) / 8)
-        int m = (int)ceilf(scaled);
-        if (m > 7) return (1 << 3) | 0;  // smallest normal: E=1, M=0
-        if (m < 1) m = 1;
-        return (uint8_t)m;
-    }
-    if (ue_exp >= 15) return 0xFE;  // clamp to max
-
-    // Extract top 3 mantissa bits, round up
-    int m = (int)(frac >> 20);  // top 3 of 23 bits
-    if (frac & 0xFFFFF) m++;    // ceil: round up if remaining bits nonzero
-    if (m >= 8) { m = 0; ue_exp++; }
-    if (ue_exp >= 15) return 0xFE;
-
-    return (uint8_t)((ue_exp << 3) | m);
-}
-
-__device__ __forceinline__ float ue4m3_to_float(uint8_t v) {
-    int e = (v >> 3) & 0xF;
-    int m = v & 0x7;
-    if (e == 0) return ldexpf((float)m / 8.0f, -6);
-    return ldexpf(1.0f + (float)m / 8.0f, e - 7);
-}
+// The element and scale-factor converters live in nvfp4_convert.cuh so the
+// gated qwen3_5_moe grouped quantiser encodes the same wire format with the
+// same code instead of a second copy. Definitions are unchanged.
+#include "nvfp4_convert.cuh"
 
 // UE8M0 conversion: 8-bit unsigned exponent, 0 mantissa bits, bias=127
 // value = 2^(exp - 127), same as IEEE FP32 exponent extraction
@@ -1318,6 +1232,87 @@ void bias_gelu_quant_bf16_to_nvfp4_swizzled(
         <<<rows, threads, smem_size, stream>>>(
             input, bias, nullptr, fp4_data, scale_factors, cols, num_blocks,
             n_row_blocks, n_col_blocks);
+}
+
+// Register-resident variant: one thread owns one 16-element scale block, so
+// (a) each input element is read and GELU'd exactly once, (b) the per-block
+// amax is a thread-local max with no shared-memory atomics, and (c) the fp4
+// write is a contiguous 8-byte store. Bit-identical output to the atomic
+// kernel above (same gelu/scale/rounding helpers). Requires cols % 8 == 0 and
+// a 16-byte-aligned input base, which the ViT fc2 producer satisfies.
+template <bool UseAwq>
+__global__ void bias_gelu_quant_bf16_to_nvfp4_swizzled_v2_kernel(
+    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* __restrict__ bias,
+    const __nv_bfloat16* __restrict__ inv_s,
+    uint8_t* __restrict__ fp4_data,
+    uint8_t* __restrict__ scale_factors,
+    int rows, int cols, int num_blocks, int n_col_blocks)
+{
+    const long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)rows * num_blocks;
+    if (g >= total) return;
+    const int row = (int)(g / num_blocks);
+    const int b = (int)(g - (long long)row * num_blocks);
+
+    const __nv_bfloat16* row_in = input + (size_t)row * cols + b * 16;
+    const __nv_bfloat16* bia = bias + b * 16;
+
+    float v[16];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        float x = __bfloat162float(row_in[j]) + __bfloat162float(bia[j]);
+        x = gelu_tanh_nvfp4(x);
+        if constexpr (UseAwq) {
+            x *= __bfloat162float(inv_s[b * 16 + j]);
+        }
+        v[j] = x;
+        amax = fmaxf(amax, fabsf(x));
+    }
+
+    const uint8_t ue_scale = float_to_ue4m3_ceil(amax / 6.0f);
+    const float scale = ue4m3_to_float(ue_scale);
+    const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+
+    const int rb = row >> 7;
+    const int ri = row & 127;
+    const int cb = b >> 2;
+    const int ci = b & 3;
+    const int out_idx = (rb * n_col_blocks + cb) * 512
+        + (ri & 31) * 16 + (ri >> 5) * 4 + ci;
+    scale_factors[out_idx] = ue_scale;
+
+    uint8_t* out = fp4_data + (size_t)row * (cols >> 1) + b * 8;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint8_t lo = float_to_fp4_e2m1(v[2 * j] * inv_scale);
+        uint8_t hi = float_to_fp4_e2m1(v[2 * j + 1] * inv_scale);
+        out[j] = (uint8_t)((hi << 4) | (lo & 0x0Fu));
+    }
+}
+
+void bias_gelu_quant_bf16_to_nvfp4_swizzled_v2(
+    const __nv_bfloat16* input,
+    const __nv_bfloat16* bias,
+    uint8_t* fp4_data,
+    uint8_t* scale_factors,
+    int rows, int cols,
+    cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || (cols & 7) != 0) {
+        bias_gelu_quant_bf16_to_nvfp4_swizzled(
+            input, bias, fp4_data, scale_factors, rows, cols, stream);
+        return;
+    }
+    int num_blocks = (cols + 15) / 16;
+    int n_col_blocks = (num_blocks + 3) / 4;
+    long long total = (long long)rows * num_blocks;
+    int threads = 256;
+    int blocks = (int)((total + threads - 1) / threads);
+    bias_gelu_quant_bf16_to_nvfp4_swizzled_v2_kernel<false>
+        <<<blocks, threads, 0, stream>>>(
+            input, bias, nullptr, fp4_data, scale_factors, rows, cols,
+            num_blocks, n_col_blocks);
 }
 
 __global__ void gather_bf16_cols_kernel(
@@ -2424,6 +2419,133 @@ void residual_add_rms_norm_to_nvfp4_swizzled_bf16_v2(
             packed, sf_swz, cols, num_blocks, n_col_blocks, eps);
 }
 
+// ── v3: v1's memory structure (register-cached residual → no h_post global
+// re-read; nothing else changes) but with a *dynamic* per-thread element count
+// (eliminates v2's fixed MAXNPER=16 over-unroll, which is wasteful for the
+// small cols=1024 denoise producer).  amax/pack phases are byte-for-byte the
+// v1 phases, so v3 is bit-identical to v1 (verified).  `threads` is a runtime
+// knob so the per-row parallelism can be tuned; falls back to v1 when the
+// per-thread count would exceed MAXNPER. ──
+__global__ void residual_add_rms_norm_to_nvfp4_swizzled_bf16_v3_kernel(
+    const __nv_bfloat16* __restrict__ h_in,
+    const __nv_bfloat16* __restrict__ attn_proj,
+    __nv_bfloat16* __restrict__ h_post,
+    const __nv_bfloat16* __restrict__ rms_weight,
+    uint8_t* __restrict__ packed,
+    uint8_t* __restrict__ sf_swz,
+    int cols, int num_blocks, int n_col_blocks,
+    float eps)
+{
+    const int row = blockIdx.x;
+    const __nv_bfloat16* row_h_in = h_in + (size_t)row * cols;
+    const __nv_bfloat16* row_attn = attn_proj + (size_t)row * cols;
+    __nv_bfloat16* row_h_post = h_post + (size_t)row * cols;
+    uint8_t* row_fp4 = packed + (size_t)row * cols / 2;
+
+    extern __shared__ float smem_dyn[];
+    float* warp_red = smem_dyn;
+    float* sf_smem = smem_dyn + 32;
+    __nv_bfloat16* normed = reinterpret_cast<__nv_bfloat16*>(
+        sf_smem + num_blocks);
+
+    constexpr int MAXNPER = 16;
+    float rbf[MAXNPER];
+    const int nper = (cols + blockDim.x - 1) / blockDim.x;
+
+    // ── Phase 1: residual sum + ssq, write h_post, cache rounding in regs ──
+    float local_ssq = 0.f;
+    for (int k = 0; k < nper; ++k) {
+        int i = threadIdx.x + k * blockDim.x;
+        if (i < cols) {
+            float a = __bfloat162float(row_h_in[i]);
+            float b = __bfloat162float(row_attn[i]);
+            __nv_bfloat16 r_bf = __float2bfloat16(a + b);
+            row_h_post[i] = r_bf;
+            rbf[k] = __bfloat162float(r_bf);
+        } else {
+            rbf[k] = 0.f;
+        }
+        local_ssq += rbf[k] * rbf[k];
+    }
+    float ssq = block_reduce_sum(local_ssq, warp_red);
+    const float rms = rsqrtf(ssq / cols + eps);
+
+    // ── Phase 2: normalize from cached regs → smem + per-block amax ──
+    for (int b = threadIdx.x; b < num_blocks; b += blockDim.x)
+        sf_smem[b] = 0.f;
+    __syncthreads();
+
+    for (int k = 0; k < nper; ++k) {
+        int i = threadIdx.x + k * blockDim.x;
+        if (i < cols) {
+            float wv = __bfloat162float(rms_weight[i]);
+            __nv_bfloat16 nb = __float2bfloat16(rbf[k] * rms * wv);
+            normed[i] = nb;
+            int blk = i >> 4;
+            atomicMax((int*)&sf_smem[blk], __float_as_int(fabsf(__bfloat162float(nb))));
+        }
+    }
+    __syncthreads();
+
+    // ── Phase 3: per-block UE4M3 SF + swizzled write ──
+    int rb = row / 128;
+    int ri = row % 128;
+    for (int b = threadIdx.x; b < num_blocks; b += blockDim.x) {
+        float amax = __int_as_float(*(int*)&sf_smem[b]);
+        float scale = amax / 6.0f;
+        uint8_t ue_scale = float_to_ue4m3_ceil(scale);
+
+        int cb = b / 4;
+        int ci = b % 4;
+        int out_idx = (rb * n_col_blocks + cb) * 512
+                      + (ri % 32) * 16 + (ri / 32) * 4 + ci;
+        sf_swz[out_idx] = ue_scale;
+        sf_smem[b] = ue4m3_to_float(ue_scale);
+    }
+    __syncthreads();
+
+    // ── Phase 4: pack normed → FP4 e2m1 (2 per byte) ──
+    int half_cols = cols >> 1;
+    for (int p = threadIdx.x; p < half_cols; p += blockDim.x) {
+        int i = p * 2;
+        int blk = i >> 4;
+        float scale = sf_smem[blk];
+        float inv_scale = (scale > 0.f) ? (1.f / scale) : 0.f;
+
+        float v0 = __bfloat162float(normed[i]) * inv_scale;
+        float v1 = __bfloat162float(normed[i + 1]) * inv_scale;
+        uint8_t lo = float_to_fp4_e2m1(v0);
+        uint8_t hi = float_to_fp4_e2m1(v1);
+        row_fp4[p] = (hi << 4) | (lo & 0x0F);
+    }
+}
+
+void residual_add_rms_norm_to_nvfp4_swizzled_bf16_v3(
+    const __nv_bfloat16* h_in, const __nv_bfloat16* attn_proj,
+    __nv_bfloat16* h_post, const __nv_bfloat16* rms_weight,
+    uint8_t* packed, uint8_t* sf_swz,
+    int rows, int cols, float eps, int threads,
+    cudaStream_t stream)
+{
+    int num_blocks = (cols + 15) / 16;
+    int n_col_blocks = (num_blocks + 3) / 4;
+    if (threads < 128) threads = 128;
+    if (threads > 1024) threads = 1024;
+    if ((cols + threads - 1) / threads > 16) {
+        residual_add_rms_norm_to_nvfp4_swizzled_bf16(
+            h_in, attn_proj, h_post, rms_weight, packed, sf_swz,
+            rows, cols, eps, stream);
+        return;
+    }
+    size_t smem_size = 32 * sizeof(float)
+                       + num_blocks * sizeof(float)
+                       + cols * sizeof(__nv_bfloat16);
+    residual_add_rms_norm_to_nvfp4_swizzled_bf16_v3_kernel
+        <<<rows, threads, smem_size, stream>>>(
+            h_in, attn_proj, h_post, rms_weight,
+            packed, sf_swz, cols, num_blocks, n_col_blocks, eps);
+}
+
 // ================================================================
 //  MX-FP8 Quantization with per-32-block UE8M0 scale factors
 //  For CUTLASS block-scaled W4A8 GEMM on Blackwell (sm_120)
@@ -2804,3 +2926,220 @@ void dequant_int32_to_bf16(const int32_t* input, __nv_bfloat16* output,
     dequant_int32_to_bf16_kernel<<<blocks, threads, 0, stream>>>(
         input, output, d_act_scale, d_weight_scale, n);
 }
+
+// ── Fused norm/activation + dynamic per-tensor FP8 quantize (FP16) ──
+// The amax needed for the scale is measured inside the norm/activation
+// kernel's own output-write pass instead of a separate absmax_kernel read
+// pass over the output buffer. CUDA-Graph safe (all ops device-side).
+
+// Fused RMSNorm + dynamic per-tensor FP8 quantize. Saves one full read of
+// xn_out (Se*D elements) vs. rms_norm_fp16 + quantize_fp8_device_fp16
+// called back-to-back. xn_out still holds the fp16 RMSNorm output
+// (unchanged contract) in case a caller needs it.
+void rms_norm_quantize_dynamic_fp8_fp16(const __half* x, const __half* weight,
+                                         __half* xn_out, __nv_fp8_e4m3* fp8_out,
+                                         float* d_scale, int seq_len, int dim,
+                                         float eps, cudaStream_t stream) {
+    cudaMemsetAsync(d_scale, 0, sizeof(float), stream);
+    rms_norm_amax_fp16(x, weight, xn_out, d_scale, seq_len, dim, eps, stream);
+    compute_scale_kernel<<<1, 1, 0, stream>>>(d_scale, d_scale);
+
+    int n = seq_len * dim;
+    int threads = 256;
+    int n2 = n >> 1;
+    int blocks = (n2 + threads - 1) / threads;
+    quantize_fp8_kernel_generic<__half><<<blocks, threads, 0, stream>>>(xn_out, fp8_out, d_scale, n);
+}
+
+// Fused SwiGLU (GELU(gate)*up) + dynamic per-tensor FP8 quantize. Saves
+// one full read of the Se*Dff intermediate vs. gate_geglu_fp16 +
+// quantize_fp8_device_fp16 called back-to-back. h_out still holds the
+// fp16 SwiGLU output (unchanged contract), e.g. for a caller that needs
+// to clamp it instead of using this fused path on outlier-clamp layers.
+void gate_geglu_quantize_dynamic_fp8_fp16(const __half* gate, const __half* up,
+                                           __half* h_out, __nv_fp8_e4m3* fp8_out,
+                                           float* d_scale, int n, cudaStream_t stream) {
+    cudaMemsetAsync(d_scale, 0, sizeof(float), stream);
+    gate_geglu_amax_fp16(gate, up, h_out, d_scale, n, stream);
+    compute_scale_kernel<<<1, 1, 0, stream>>>(d_scale, d_scale);
+
+    int threads = 256;
+    int n2 = n >> 1;
+    int blocks = (n2 + threads - 1) / threads;
+    quantize_fp8_kernel_generic<__half><<<blocks, threads, 0, stream>>>(h_out, fp8_out, d_scale, n);
+}
+
+// Fused residual add (in-place, fp16-rounded) + RMSNorm + dynamic
+// per-tensor FP8 quantize. Replaces residual_add_fp16 + rms_norm_fp16 +
+// amax + quantize with one elementwise kernel (register-cached residual,
+// amax folded into the xn write pass) plus the scale/quantize pass.
+// xn_out still holds the fp16 RMSNorm output for callers that need it.
+void residual_add_rms_norm_quantize_dynamic_fp8_fp16(
+    __half* residual, const __half* x, const __half* weight,
+    __half* xn_out, __nv_fp8_e4m3* fp8_out, float* d_scale,
+    int seq_len, int dim, float eps, cudaStream_t stream) {
+    cudaMemsetAsync(d_scale, 0, sizeof(float), stream);
+    residual_add_rms_norm_amax_fp16(residual, x, weight, xn_out, d_scale,
+                                    seq_len, dim, eps, stream);
+    compute_scale_kernel<<<1, 1, 0, stream>>>(d_scale, d_scale);
+
+    int n = seq_len * dim;
+    int threads = 256;
+    int n2 = n >> 1;
+    int blocks = (n2 + threads - 1) / threads;
+    quantize_fp8_kernel_generic<__half><<<blocks, threads, 0, stream>>>(xn_out, fp8_out, d_scale, n);
+}
+
+#ifdef FLASHRT_ENABLE_CHAMELEON
+// ── FP16-input per-row INT8 quantization ──
+// FP16 siblings of quantize_int8_rowwise (bf16). Skip the FP16→BF16 cast
+// a FP16-backbone model on Orin SM87 would otherwise pay before the bf16
+// kernel.
+__global__ void quantize_int8_rowwise_fp16_kernel(
+    const __half* __restrict__ input,
+    int8_t* __restrict__ output,
+    float* __restrict__ scales,
+    int rows, int cols)
+{
+    int row = blockIdx.x;
+    if (row >= rows) return;
+
+    const __half* in_row = input + static_cast<size_t>(row) * cols;
+    int8_t* out_row = output + static_cast<size_t>(row) * cols;
+
+    float tmax = 0.0f;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        tmax = fmaxf(tmax, fabsf(to_f32(in_row[j])));
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, off));
+    }
+
+    __shared__ float warp_max[8];
+    int wid = threadIdx.x >> 5;
+    int lid = threadIdx.x & 31;
+    if (lid == 0) {
+        warp_max[wid] = tmax;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        tmax = (lid < (blockDim.x >> 5)) ? warp_max[lid] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, off));
+        }
+    }
+
+    __shared__ float scale_s;
+    if (threadIdx.x == 0) {
+        float s = fmaxf(tmax / 127.0f, 1e-10f);
+        scales[row] = s;
+        scale_s = s;
+    }
+    __syncthreads();
+
+    float inv_s = 1.0f / scale_s;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        float v = to_f32(in_row[j]) * inv_s;
+        int q = __float2int_rn(v);
+        q = (q < -127) ? -127 : ((q > 127) ? 127 : q);
+        out_row[j] = static_cast<int8_t>(q);
+    }
+}
+
+// Vectorized variant: 16B loads (8 elems) + the row cached in smem so
+// the quant pass re-reads smem instead of DRAM (a >L2 row makes the
+// scalar kernel's second global read pure DRAM traffic). Max-reduce is
+// order-independent and the quant math elementwise → output is
+// bit-identical to the scalar kernel. Requires cols % 8 == 0.
+// smem = cols*2 B (22 KB at cols=11008; 7 blocks/SM on Orin's 164 KB).
+__global__ void quantize_int8_rowwise_fp16_vec8_kernel(
+    const __half* __restrict__ input,
+    int8_t* __restrict__ output,
+    float* __restrict__ scales,
+    int rows, int cols)
+{
+    extern __shared__ char smem_raw[];
+    uint4* srow = reinterpret_cast<uint4*>(smem_raw);
+
+    int row = blockIdx.x;
+    if (row >= rows) return;
+
+    const uint4* in4 = reinterpret_cast<const uint4*>(
+        input + static_cast<size_t>(row) * cols);
+    uint2* out2 = reinterpret_cast<uint2*>(
+        output + static_cast<size_t>(row) * cols);
+    const int n8 = cols >> 3;
+
+    float tmax = 0.0f;
+    for (int j = threadIdx.x; j < n8; j += blockDim.x) {
+        uint4 v = in4[j];
+        srow[j] = v;
+        const __half2* p = reinterpret_cast<const __half2*>(&v);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            tmax = fmaxf(tmax, fmaxf(fabsf(to_f32(p[k].x)),
+                                     fabsf(to_f32(p[k].y))));
+        }
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, off));
+    }
+    __shared__ float warp_max[8];
+    int wid = threadIdx.x >> 5;
+    int lid = threadIdx.x & 31;
+    if (lid == 0) warp_max[wid] = tmax;
+    __syncthreads();
+    if (wid == 0) {
+        tmax = (lid < (blockDim.x >> 5)) ? warp_max[lid] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffff, tmax, off));
+        }
+    }
+    __shared__ float scale_s;
+    if (threadIdx.x == 0) {
+        float s = fmaxf(tmax / 127.0f, 1e-10f);
+        scales[row] = s;
+        scale_s = s;
+    }
+    __syncthreads();
+
+    float inv_s = 1.0f / scale_s;
+    for (int j = threadIdx.x; j < n8; j += blockDim.x) {
+        uint4 v = srow[j];
+        const __half2* p = reinterpret_cast<const __half2*>(&v);
+        uint2 o;
+        int8_t* ob = reinterpret_cast<int8_t*>(&o);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float v0 = to_f32(p[k].x) * inv_s;
+            float v1 = to_f32(p[k].y) * inv_s;
+            int q0 = __float2int_rn(v0);
+            int q1 = __float2int_rn(v1);
+            q0 = (q0 < -127) ? -127 : ((q0 > 127) ? 127 : q0);
+            q1 = (q1 < -127) ? -127 : ((q1 > 127) ? 127 : q1);
+            ob[2 * k] = static_cast<int8_t>(q0);
+            ob[2 * k + 1] = static_cast<int8_t>(q1);
+        }
+        out2[j] = o;
+    }
+}
+
+void quantize_int8_rowwise_fp16(const __half* input, int8_t* output,
+                                 float* d_scales, int rows, int cols,
+                                 cudaStream_t stream) {
+    if ((cols & 7) == 0) {
+        int smem = cols * 2;
+        quantize_int8_rowwise_fp16_vec8_kernel
+            <<<rows, 256, smem, stream>>>(input, output, d_scales, rows, cols);
+        return;
+    }
+    int threads = (cols < 256) ? cols : 256;
+    threads = ((threads + 31) / 32) * 32;
+    if (threads < 32) threads = 32;
+    quantize_int8_rowwise_fp16_kernel<<<rows, threads, 0, stream>>>(
+        input, output, d_scales, rows, cols);
+}
+#endif  // FLASHRT_ENABLE_CHAMELEON

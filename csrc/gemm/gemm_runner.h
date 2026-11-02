@@ -70,7 +70,23 @@ public:
                   int M, int N, int K,
                   cudaStream_t stream = 0);
 
+    // BF16 + BIAS epilogue over the same B layout as bf16_run:
+    //   D(M,N) = A(M,K) @ B(N,K)^T + bias(N), all row-major BF16, fp32 accumulate.
+    // B is an nn.Linear weight as stored, (N,K), so no transpose or repack is
+    // needed on the caller's side, and the sum is rounded to BF16 exactly once.
+    // bf16_nn_bias computes the same shape from a (K,N) B; this is the (N,K)
+    // twin, and it reaches cuBLASLt through column-major views because the
+    // row-order formulation with a BIAS epilogue has no algorithm on sm_120 —
+    // see the note in gemm_runner.cu.
+    void bf16_nt_bias(void* A, void* B, void* D, void* bias,
+                      int M, int N, int K,
+                      cudaStream_t stream = 0);
+
     // BF16: D = A(M,K) @ B(K,N)  (row-major, no transpose)
+    // FP16 GEMM with a fused per-column bias epilogue.
+    void fp16_nn_bias(void* A, void* B, void* D, void* bias,
+                      int M, int N, int K, cudaStream_t stream);
+
     void bf16_nn(void* A, void* B, void* D,
                  int M, int N, int K,
                  cudaStream_t stream = 0);
@@ -120,6 +136,14 @@ public:
                     int M, int N, int K,
                     float* d_scale_a, float* d_scale_b,
                     cudaStream_t stream = 0);
+
+    // FP8 no-transpose: D_fp16 = A_fp8(M,K) @ B_fp8(K,N) with device scale pointers
+    // Same as fp8_nn_dev but with FP16 output (avoids bf16→fp16 cast overhead).
+    // Supports autotuning via autotune_fp8_nn_dev_fp16.
+    void fp8_nn_dev_fp16(void* A, void* B, void* D,
+                         int M, int N, int K,
+                         float* d_scale_a, float* d_scale_b,
+                         cudaStream_t stream = 0);
 
     // FP8 transpose-B path for SM89-compatible cuBLASLt layouts:
     // D_bf16 = A_fp8(M,K) @ B_fp8(N,K)^T with device scale pointers.
@@ -181,6 +205,10 @@ public:
                              int M, int N, int K,
                              float* d_scale_a, float* d_scale_b,
                              int num_algos = 16);
+    void autotune_fp8_nn_dev_fp16(void* A, void* B, void* D,
+                                  int M, int N, int K,
+                                  float* d_scale_a, float* d_scale_b,
+                                  int num_algos = 16);
     void autotune_fp8_nt_dev(void* A, void* B, void* D,
                              int M, int N, int K,
                              float* d_scale_a, float* d_scale_b,
@@ -201,7 +229,7 @@ private:
 
     // ── GEMM descriptor + algorithm cache ──
     enum GemmType { BF16_NN = 0, BF16_NN_RES = 1, FP8_NN_DEV = 2,
-                    FP8_NT_DEV = 5, FP16_NN = 4
+                    FP8_NT_DEV = 5, FP16_NN = 4, FP8_NN_DEV_FP16 = 6
 #ifdef ENABLE_NVFP4
         , FP4_NN_DEV = 3
 #endif

@@ -114,6 +114,7 @@ BF16_NP = ml_dtypes.bfloat16  # real BF16 numpy dtype for numeric staging
 FP8 = np.uint8
 FP32 = np.float32
 INT8 = np.int8
+INT32 = np.int32
 
 
 class Pi05Pipeline:
@@ -185,11 +186,35 @@ class Pi05Pipeline:
                  vision_pool_factor: int = 1,
                  vision_num_layers: int = VIS_L,
                  num_steps: int = NUM_STEPS_DEFAULT,
-                 fixed_shape: bool = False):
+                 fixed_shape: bool = False,
+                 denoise_trace: bool = False,
+                 prefix_export: bool = False,
+                 decoder_kernel: str = "cublaslt",
+                 prefix_precision: str = "fp8",
+                 sde: bool = False,
+                 decoder_precision: str = "fp8"):
         self.gemm = gemm
         self.fvk = fvk
         self.attn = attn_backend
         self.weights = weights
+        # Denoise trace: record every denoising step's input x_s and its
+        # increment delta_s into two extra buffers. The copies are issued
+        # inside transformer_decoder, so they are captured into the graph
+        # with everything else; off by default, in which case the default
+        # graph is byte-identical to a pipeline built without the option.
+        self.denoise_trace = bool(denoise_trace)
+        # Prefix export: after the encoder, copy the final Gemma-2B hidden
+        # state (vision + language tokens) into a separate buffer so a
+        # consumer can pool it as a feature (value functions). Captured
+        # into the graph like the trace; off by default.
+        self.prefix_export = bool(prefix_export)
+        # Stochastic sampler: every denoising step adds sigma[step] * eps[step]
+        # on top of the flow increment (eps and sigma live in device buffers
+        # written per call; sigma == 0 reproduces the ODE sampler bit for bit,
+        # so one captured graph serves both).
+        self.sde = bool(sde)
+        if self.sde and not hasattr(fvk, "pi05_sde_residual_add"):
+            raise RuntimeError("sde=True requires FLASHRT_ENABLE_PI05_SDE=ON")
 
         # Fixed-shape state-prompt mode: one captured graph at the MAX prompt
         # length serves every length via seqused masking + devpos K/V append.
@@ -291,6 +316,18 @@ class Pi05Pipeline:
         self._gemms_autotuned = False
         self._fp8_current_decoder_step = -1
         self._allocate_fp8_scratch()
+        # Skinny FP8 decoder GEMM family (sm_120a): K-split partials with
+        # fused consumers and programmatic dependent launch. Selected by
+        # ``decoder_kernel`` ("auto" | "skinny" | "cublaslt"); only the
+        # calibrated FP8 decoder path uses it, everything else is unchanged.
+        self._skinny = self._init_skinny_decoder(decoder_kernel)
+        # NVFP4 decoder: the skinny family's GEMMs on block-scaled 4-bit
+        # weights and activations; the consumers emit NVFP4 directly.
+        self._dec_fp4 = self._init_decoder_nvfp4(decoder_precision)
+        # NVFP4 prefix FFNs: SigLIP and Gemma FFNs on block-scaled 4-bit
+        # operands with the quantization fused into their producers; the
+        # attention projections keep the calibrated FP8 path.
+        self._ffn_fp4 = self._init_ffn_nvfp4(prefix_precision)
         self.int8_act_scales = {}  # name -> CudaBuffer(rows, fp32), runtime-dynamic
         self._allocate_int8_scratch()
         self._allocate_encoder_int8_scratch()
@@ -388,6 +425,12 @@ class Pi05Pipeline:
         # them and therefore keep byte-identical behavior.
         B["rtc_prefix_weights"] = CudaBuffer.device_empty(ds, FP32)
         B["rtc_guidance_weight"] = CudaBuffer.device_empty(1, FP32)
+        if self.denoise_trace:
+            self._allocate_denoise_trace_buffers(B, ds)
+        if self.sde:
+            self._allocate_sde_buffers(B, ds)
+        if self.prefix_export:
+            B["prefix_hidden"] = CudaBuffer.device_empty(es * ENC_D, BF16)
         # Decoder scratch for ada_rms_norm output + gate
         B["x_normed_buf"] = CudaBuffer.device_empty(ds * DEC_D, BF16)
         B["gate_buf"] = CudaBuffer.device_empty(ds * DEC_D, BF16)
@@ -782,6 +825,631 @@ class Pi05Pipeline:
             act_i8_ptr, weight_name, out_bf16_ptr, M, N, K,
             layer_scale.ptr.value, stream)
 
+    # ══════════════════════════════════════════════════════════════════
+    #   Skinny FP8 decoder GEMM family (sm_120a)
+    # ══════════════════════════════════════════════════════════════════
+
+    # Tile configuration per (N, K) for chunk-sized row counts, measured on
+    # RTX 5090 with cold weights and PDL on (see docs/pi05_decoder_skinny.md).
+    _SKINNY_CFG_SMALL_ROWS = {
+        ((DEC_NH + 2 * DEC_NKV) * DEC_HD, DEC_D): 3,   # qkv   64x128
+        (DEC_D, DEC_NH * DEC_HD): 6,                   # o     128x256, 8 warps
+        (2 * DEC_H, DEC_D): 5,                         # gate_up 64x512
+        (DEC_D, DEC_H): 5,                             # down  64x512
+    }
+
+    def _init_skinny_decoder(self, mode: str) -> bool:
+        mode = (mode or "auto").lower()
+        if mode not in ("auto", "skinny", "cublaslt"):
+            raise ValueError(f"decoder_kernel must be auto|skinny|cublaslt, got {mode!r}")
+        if mode == "cublaslt" or not (self.use_fp8 and self.use_fp8_decoder):
+            return False
+        probe = getattr(self.fvk, "pi05_dec_skinny_available", None)
+        available = bool(probe is not None and probe())
+        if not available:
+            if mode == "skinny":
+                raise RuntimeError(
+                    "decoder_kernel='skinny' needs the sm_120a kernel build "
+                    "(GPU_ARCH=120, FLASHRT_ENABLE_PI05_SKINNY=ON) on a Blackwell GPU")
+            return False
+        # Weight rows: the family reads [N, K]; the "kn" layout carries a
+        # transposed copy under "<name>__nk" (see the frontend), the "nk"
+        # layout uses the tensors as they are.
+        fp8_weights = self.weights.get("fp8", {})
+        if "decoder_attn_qkv_w_0__nk" in fp8_weights:
+            self._skinny_weight_suffix = "__nk"
+        elif self.fp8_layout == "nk" or self.weights.get("dec_nvfp4"):
+            # NVFP4 decoder weights carry their own [N, K] layout.
+            self._skinny_weight_suffix = ""
+        else:
+            if mode == "skinny":
+                raise RuntimeError(
+                    "decoder_kernel='skinny' needs [N, K] decoder weights; the "
+                    "frontend did not provide the transposed copies")
+            return False
+        self._skinny_pdl = os.environ.get("FLASHRT_PI05_SKINNY_PDL", "1") != "0"
+        self._skinny_cfg: dict[tuple[int, int], int] = dict(self._SKINNY_CFG_SMALL_ROWS)
+        self._skinny_partials: CudaBuffer | None = None
+        self._skinny_partials_rows = 0
+        self._skinny_ensure_partials(self.chunk_size)
+        # Single-launch split-KV cross-attention joining the PDL chain
+        # (FLASHRT_PI05_SKINNY_ATTN=0 keeps the FlashAttention-2 pair).
+        # Needs the packed decoder output buffer and a chunk of <= 16 rows.
+        self._skinny_attn = (os.environ.get("FLASHRT_PI05_SKINNY_ATTN", "1") != "0"
+                             and hasattr(self.fvk, "pi05_dec_skinny_attn")
+                             and self.chunk_size <= 16
+                             and bool(self._attn_ptrs.get("dec_O", 0)))
+        self._skinny_attn_scratch: CudaBuffer | None = None
+        self._skinny_attn_counters: CudaBuffer | None = None
+        self._skinny_attn_samples = 0
+        if self._skinny_attn:
+            self._skinny_ensure_attn_scratch(1)
+        return True
+
+    def _skinny_ensure_attn_scratch(self, samples: int) -> None:
+        """Size the split-KV partial scratch and counters for ``samples``
+        batch slots (before capture; the batched pipeline calls it with B)."""
+        if samples <= self._skinny_attn_samples:
+            return
+        kv_len = self.encoder_seq_len + self.chunk_size
+        splits = self.fvk.pi05_dec_skinny_attn_splits(kv_len)
+        floats = self.fvk.pi05_dec_skinny_attn_scratch_floats(splits, samples, DEC_NH)
+        self._skinny_attn_scratch = CudaBuffer.device_zeros(int(floats), FP32)
+        self._skinny_attn_counters = CudaBuffer.device_zeros(samples * DEC_NH, INT32)
+        self._skinny_attn_samples = samples
+
+    def _skinny_ensure_partials(self, rows: int) -> None:
+        """Size the FP32 partial-sum scratch for ``rows`` decoder rows.
+
+        Must run before graph capture (allocation is not capturable); the
+        batched pipeline calls it with ``B * chunk`` from its constructor.
+        """
+        if not getattr(self, "_skinny", False) and self._skinny_partials is not None:
+            return
+        if rows <= self._skinny_partials_rows:
+            return
+        elems = 0
+        for (n, k), cfg in self._skinny_cfg.items():
+            splits = k // self.fvk.pi05_dec_skinny_config_k_chunk(cfg)
+            elems = max(elems, splits * rows * n)
+        for (n, k), cfg in getattr(self, "_dec_fp4_cfg", {}).items():
+            splits = k // self.fvk.nvfp4_skinny_config_k_chunk(cfg)
+            elems = max(elems, splits * rows * n)
+        self._skinny_partials = CudaBuffer.device_zeros(elems, FP32)
+        self._skinny_partials_rows = rows
+
+    def _skinny_shape(self, n: int, k: int) -> tuple[int, int]:
+        """(cfg, splits) for a decoder GEMM of weight shape (N, K)."""
+        cfg = self._skinny_cfg[(n, k)]
+        return cfg, k // self.fvk.pi05_dec_skinny_config_k_chunk(cfg)
+
+    def _decoder_layer_skinny(self, i: int, step: int, enc_seq: int, ds: int,
+                              skip_c1: bool, stream: int, *,
+                              rows: int | None = None, suffix: str = "",
+                              attn_ptrs: dict | None = None,
+                              kv_ptrs: tuple[int, int] | None = None,
+                              kv_base_ptrs: tuple[int, int] | None = None,
+                              devpos_ptr: int = 0, kv_sample_stride: int = 0,
+                              dec_o_ptr_fn=None) -> None:
+        """One decoder layer on the skinny FP8 family (calibrated FP8 only).
+
+        Per layer: 4 K-split GEMMs, each followed by one fused consumer
+        (RoPE + cache write; gated residual + adaptive norm + FP8 quantize
+        for the next GEMM; GeGLU + FP8 quantize), plus the attention call.
+        The last layer's consumer also performs the final adaptive norm
+        into ``x_normed_buf`` so the caller skips its own.
+        """
+        if self._dec_fp4:
+            self._decoder_layer_skinny_fp4(
+                i, step, enc_seq, ds, skip_c1, stream, rows=rows, suffix=suffix,
+                attn_ptrs=attn_ptrs, kv_ptrs=kv_ptrs, kv_base_ptrs=kv_base_ptrs,
+                devpos_ptr=devpos_ptr, kv_sample_stride=kv_sample_stride,
+                dec_o_ptr_fn=dec_o_ptr_fn)
+            return
+        fvk = self.fvk
+        B = self.bufs
+        m = rows if rows is not None else ds
+        pdl = self._skinny_pdl
+        part = self._skinny_partials.ptr.value
+        ap = attn_ptrs if attn_ptrs is not None else self._attn_ptrs
+        x_ptr = B["decoder_x" + suffix].ptr.value
+        act_fp8 = B["dec_act_fp8" + suffix].ptr.value
+        act_fp8_large = B["dec_act_fp8_large" + suffix].ptr.value
+        gate = B["gate_buf" + suffix].ptr.value
+        x_normed = B["x_normed_buf" + suffix].ptr.value
+        ones = self._rms_ones_dec.ptr.value
+
+        qkv_name = f"decoder_attn_qkv_w_{i}"
+        o_name = f"decoder_attn_o_w_{i}"
+        gu_name = f"decoder_ffn_gate_up_w_{i}"
+        down_name = f"decoder_ffn_down_w_{i}"
+        act_scale_qkv = self._fp8_static_scale_ptr(qkv_name)
+        act_scale_o = self._fp8_static_scale_ptr(o_name)
+        act_scale_gu = self._fp8_static_scale_ptr(gu_name)
+        act_scale_down = self._fp8_static_scale_ptr(down_name)
+
+        # C1 (first layer of a step only; later layers get it from the
+        # previous layer's consumer).
+        if not skip_c1:
+            fvk.ada_rms_norm_style_fp8(
+                x_ptr, ones,
+                self._style_slice_ptr("decoder_style_attn", step, i),
+                act_fp8, gate, m, DEC_D, 1e-6, act_scale_qkv, stream=stream)
+
+        def _check(rc: int, what: str) -> None:
+            if rc != 0:
+                raise RuntimeError(f"skinny decoder {what} failed: cudaError {rc}")
+
+        # QKV projection -> RoPE + K/V cache append.
+        w_qkv, ws_qkv = self._weight_fp8(qkv_name + self._skinny_weight_suffix)
+        n_qkv = (DEC_NH + 2 * DEC_NKV) * DEC_HD
+        cfg, splits = self._skinny_shape(n_qkv, DEC_D)
+        _check(fvk.pi05_dec_skinny_gemm(act_fp8, w_qkv, part, m, n_qkv, DEC_D, cfg, pdl, stream), "qkv gemm")
+        if kv_ptrs is None:
+            if self._fixed_shape:
+                kv_ptrs = self._enc_kv_layer_ptrs(i, offset_tokens=0)
+                devpos_ptr = self.attn.dec_devpos.data_ptr()
+            else:
+                kv_ptrs = self._enc_kv_layer_ptrs(i, offset_tokens=enc_seq)
+        _check(fvk.pi05_dec_skinny_sum_rope(
+            part, splits, act_scale_qkv, ws_qkv,
+            B["decoder_rope_weights"].ptr.value, ap["dec_Q"], kv_ptrs[0], kv_ptrs[1],
+            devpos_ptr, m, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD,
+            ds, kv_sample_stride, pdl, stream), "qkv rope")
+
+        # Cross-attention over the encoder cache + fresh action rows: one
+        # split-KV launch in the PDL chain, or the backend's FA2 pair.
+        if self._skinny_attn:
+            samples = m // ds
+            k_base, v_base = kv_base_ptrs if kv_base_ptrs is not None else self._enc_kv_layer_ptrs(i, 0)
+            seqused_ptr = self.attn.dec_seqused.data_ptr() if self._fixed_shape else 0
+            dec_o_ptr = ap["dec_O"]
+            _check(fvk.pi05_dec_skinny_attn(
+                ap["dec_Q"], k_base, v_base, dec_o_ptr, ds, samples, DEC_NH, DEC_NH * DEC_HD,
+                enc_seq + ds, seqused_ptr, kv_sample_stride, 1.0 / math.sqrt(DEC_HD),
+                self._skinny_attn_scratch.ptr.value, self._skinny_attn_counters.ptr.value,
+                pdl, stream), "attention")
+        elif dec_o_ptr_fn is not None:
+            dec_o_ptr = dec_o_ptr_fn()
+        else:
+            dec_o_ptr = self.attn.run("decoder", i, q_seq=ds, kv_seq=enc_seq + ds, stream=stream)
+
+        # Output projection (BF16 attention output quantized on load) ->
+        # gated residual + adaptive norm -> FP8 for gate_up.
+        w_o, ws_o = self._weight_fp8(o_name + self._skinny_weight_suffix)
+        cfg, splits = self._skinny_shape(DEC_D, DEC_NH * DEC_HD)
+        _check(fvk.pi05_dec_skinny_gemm_bf16_act(dec_o_ptr, act_scale_o, w_o, part, m, DEC_D,
+                                            DEC_NH * DEC_HD, cfg, pdl, stream), "o gemm")
+        _check(fvk.pi05_dec_skinny_residual_ada_norm(
+            part, splits, act_scale_o, ws_o, x_ptr, gate, ones,
+            self._style_slice_ptr("decoder_style_ffn", step, i),
+            act_fp8, 0, act_scale_gu, gate, m, DEC_D, 1e-6, pdl, stream), "o norm")
+
+        # gate_up -> GeGLU -> FP8 for down.
+        w_gu, ws_gu = self._weight_fp8(gu_name + self._skinny_weight_suffix)
+        cfg, splits = self._skinny_shape(2 * DEC_H, DEC_D)
+        _check(fvk.pi05_dec_skinny_gemm(act_fp8, w_gu, part, m, 2 * DEC_H, DEC_D, cfg, pdl, stream), "gate_up gemm")
+        _check(fvk.pi05_dec_skinny_gate_gelu_fp8(part, splits, act_scale_gu, ws_gu, act_fp8_large,
+                                            m, DEC_H, act_scale_down, pdl, stream), "geglu")
+
+        # down -> gated residual + next layer's adaptive norm (FP8), or the
+        # final adaptive norm (BF16 into x_normed_buf) on the last layer.
+        w_down, ws_down = self._weight_fp8(down_name + self._skinny_weight_suffix)
+        cfg, splits = self._skinny_shape(DEC_D, DEC_H)
+        _check(fvk.pi05_dec_skinny_gemm(act_fp8_large, w_down, part, m, DEC_D, DEC_H, cfg, pdl, stream), "down gemm")
+        if i < DEC_L - 1:
+            next_scale = self._fp8_static_scale_ptr(f"decoder_attn_qkv_w_{i + 1}")
+            _check(fvk.pi05_dec_skinny_residual_ada_norm(
+                part, splits, act_scale_down, ws_down, x_ptr, gate, ones,
+                self._style_slice_ptr("decoder_style_attn", step, i + 1),
+                act_fp8, 0, next_scale, gate, m, DEC_D, 1e-6, pdl, stream), "down norm")
+        else:
+            _check(fvk.pi05_dec_skinny_residual_ada_norm(
+                part, splits, act_scale_down, ws_down, x_ptr, gate, ones,
+                self._style_slice_ptr("decoder_style_final", step),
+                0, x_normed, 0, gate, m, DEC_D, 1e-6, pdl, stream), "final norm")
+
+    # ══════════════════════════════════════════════════════════════════
+    #   Skinny NVFP4 decoder (sm_120a)
+    # ══════════════════════════════════════════════════════════════════
+
+    # Tile configuration per (N, K) for chunk-sized row counts, chosen on the
+    # captured decoder graph (RTX 5090): wide K chunks keep the split count -
+    # and with it the partial-sum traffic of the fused consumers - low.
+    _DEC_FP4_CFG_SMALL_ROWS = {
+        ((DEC_NH + 2 * DEC_NKV) * DEC_HD, DEC_D): 5,   # qkv     128x1024 (one split)
+        (DEC_D, DEC_NH * DEC_HD): 6,                   # o       128x256, 8 warps
+        (2 * DEC_H, DEC_D): 5,                         # gate_up 128x1024 (one split)
+        (DEC_D, DEC_H): 5,                             # down    128x1024 (4 splits)
+    }
+
+    _DEC_FP4_KERNELS = ("nvfp4_skinny_gemm", "nvfp4_skinny_gemm_bf16_act", "nvfp4_skinny_config_k_chunk",
+                        "nvfp4_skinny_config_supports", "pi05_dec_fp4_residual_ada_norm",
+                        "pi05_dec_fp4_gate_gelu", "pi05_dec_fp4_action_in_norm")
+
+    def _init_decoder_nvfp4(self, precision: str) -> bool:
+        precision = (precision or "fp8").lower()
+        if precision == "fp8":
+            return False
+        if precision != "nvfp4":
+            raise ValueError(f"decoder_precision must be fp8 or nvfp4, got {precision!r}")
+        if not self._skinny:
+            raise RuntimeError(
+                "decoder_precision='nvfp4' runs on the skinny decoder family: it needs "
+                "decoder_kernel='skinny', the calibrated FP8 decoder and a "
+                "FLASHRT_ENABLE_PI05_SKINNY=ON build")
+        missing = [fn for fn in self._DEC_FP4_KERNELS if not hasattr(self.fvk, fn)]
+        if missing:
+            raise RuntimeError("decoder_precision='nvfp4' needs a GPU_ARCH=120 build with "
+                               "FLASHRT_ENABLE_PI05_SKINNY=ON and FLASHRT_ENABLE_PI05_NVFP4=ON "
+                               f"(missing: {', '.join(missing)})")
+        table = self.weights.get("dec_nvfp4") or {}
+        if f"decoder_ffn_down_w_{DEC_L - 1}" not in table:
+            raise RuntimeError("decoder_precision='nvfp4' but the frontend provided no NVFP4 decoder weights")
+        self._dec_fp4_cfg: dict[tuple[int, int], int] = dict(self._DEC_FP4_CFG_SMALL_ROWS)
+        for env, key in (("FLASHRT_PI05_DEC_FP4_CFG_QKV", ((DEC_NH + 2 * DEC_NKV) * DEC_HD, DEC_D)),
+                         ("FLASHRT_PI05_DEC_FP4_CFG_O", (DEC_D, DEC_NH * DEC_HD)),
+                         ("FLASHRT_PI05_DEC_FP4_CFG_GU", (2 * DEC_H, DEC_D)),
+                         ("FLASHRT_PI05_DEC_FP4_CFG_DOWN", (DEC_D, DEC_H))):
+            if env in os.environ:
+                self._dec_fp4_cfg[key] = int(os.environ[env])
+        for (n, k), cfg in self._dec_fp4_cfg.items():
+            if not self.fvk.nvfp4_skinny_config_supports(cfg, n, k):
+                raise ValueError(f"NVFP4 decoder config {cfg} does not tile N={n}, K={k}")
+        self._skinny_partials_rows = 0
+        self._skinny_ensure_partials(self.chunk_size)
+        self._dec_fp4_ensure_sf("", self.chunk_size)
+        return True
+
+    def _dec_fp4_ensure_sf(self, suffix: str, rows: int) -> None:
+        """NVFP4 activation scale buffers for ``rows`` decoder rows (before
+        capture). The e2m1 data reuses the FP8 activation scratch, which is
+        twice as large as needed."""
+        B = self.bufs
+        for name, cols in (("dec_act_sf", DEC_D // 16), ("dec_act_sf_large", DEC_H // 16)):
+            key = name + suffix
+            if key not in B or B[key].nbytes < rows * cols:
+                B[key] = CudaBuffer.device_zeros(rows * cols, INT8)
+
+    def _dec_fp4_shape(self, n: int, k: int) -> tuple[int, int]:
+        cfg = self._dec_fp4_cfg[(n, k)]
+        return cfg, k // self.fvk.nvfp4_skinny_config_k_chunk(cfg)
+
+    def _decoder_layer_skinny_fp4(self, i: int, step: int, enc_seq: int, ds: int,
+                                  skip_c1: bool, stream: int, *,
+                                  rows: int | None = None, suffix: str = "",
+                                  attn_ptrs: dict | None = None,
+                                  kv_ptrs: tuple[int, int] | None = None,
+                                  kv_base_ptrs: tuple[int, int] | None = None,
+                                  devpos_ptr: int = 0, kv_sample_stride: int = 0,
+                                  dec_o_ptr_fn=None) -> None:
+        """One decoder layer on the skinny NVFP4 family.
+
+        Same structure as :meth:`_decoder_layer_skinny`: 4 K-split GEMMs on
+        e2m1 operands, each followed by one fused consumer. The consumers
+        that feed a GEMM (gated residual + adaptive norm, GeGLU) emit NVFP4
+        with the FP8 calibration scale as global scale; the attention output
+        is quantized on load inside the output-projection GEMM. No
+        standalone quantize launch remains.
+        """
+        if not skip_c1:
+            raise RuntimeError("NVFP4 decoder layers expect the previous consumer to emit their input")
+        fvk = self.fvk
+        B = self.bufs
+        m = rows if rows is not None else ds
+        pdl = self._skinny_pdl
+        part = self._skinny_partials.ptr.value
+        ap = attn_ptrs if attn_ptrs is not None else self._attn_ptrs
+        x_ptr = B["decoder_x" + suffix].ptr.value
+        act = B["dec_act_fp8" + suffix].ptr.value
+        act_large = B["dec_act_fp8_large" + suffix].ptr.value
+        if "dec_act_sf" + suffix not in B:
+            raise RuntimeError(f"NVFP4 decoder scale buffers for {suffix!r} were not allocated before capture")
+        act_sf = B["dec_act_sf" + suffix].ptr.value
+        act_sf_large = B["dec_act_sf_large" + suffix].ptr.value
+        gate = B["gate_buf" + suffix].ptr.value
+        x_normed = B["x_normed_buf" + suffix].ptr.value
+        ones = self._rms_ones_dec.ptr.value
+        Wq = self.weights["dec_nvfp4"]
+
+        qkv_name = f"decoder_attn_qkv_w_{i}"
+        o_name = f"decoder_attn_o_w_{i}"
+        gu_name = f"decoder_ffn_gate_up_w_{i}"
+        down_name = f"decoder_ffn_down_w_{i}"
+        gs_qkv = self._fp8_static_scale_ptr(qkv_name)
+        gs_o = self._fp8_static_scale_ptr(o_name)
+        gs_gu = self._fp8_static_scale_ptr(gu_name)
+        gs_down = self._fp8_static_scale_ptr(down_name)
+
+        def _check(rc: int, what: str) -> None:
+            if rc != 0:
+                raise RuntimeError(f"NVFP4 decoder {what} failed: cudaError {rc}")
+
+        # QKV projection -> RoPE + K/V cache append (FP8 family consumer).
+        w, wsf, wgs = Wq[qkv_name]
+        n_qkv = (DEC_NH + 2 * DEC_NKV) * DEC_HD
+        cfg, splits = self._dec_fp4_shape(n_qkv, DEC_D)
+        _check(fvk.nvfp4_skinny_gemm(act, act_sf, w, wsf, part, m, n_qkv, DEC_D, cfg, pdl, stream), "qkv gemm")
+        if kv_ptrs is None:
+            if self._fixed_shape:
+                kv_ptrs = self._enc_kv_layer_ptrs(i, offset_tokens=0)
+                devpos_ptr = self.attn.dec_devpos.data_ptr()
+            else:
+                kv_ptrs = self._enc_kv_layer_ptrs(i, offset_tokens=enc_seq)
+        _check(fvk.pi05_dec_skinny_sum_rope(
+            part, splits, gs_qkv, wgs,
+            B["decoder_rope_weights"].ptr.value, ap["dec_Q"], kv_ptrs[0], kv_ptrs[1],
+            devpos_ptr, m, DEC_NH * DEC_HD, DEC_NKV * DEC_HD, DEC_NKV * DEC_HD, DEC_HD,
+            ds, kv_sample_stride, pdl, stream), "qkv rope")
+
+        if self._skinny_attn:
+            samples = m // ds
+            k_base, v_base = kv_base_ptrs if kv_base_ptrs is not None else self._enc_kv_layer_ptrs(i, 0)
+            seqused_ptr = self.attn.dec_seqused.data_ptr() if self._fixed_shape else 0
+            dec_o_ptr = ap["dec_O"]
+            _check(fvk.pi05_dec_skinny_attn(
+                ap["dec_Q"], k_base, v_base, dec_o_ptr, ds, samples, DEC_NH, DEC_NH * DEC_HD,
+                enc_seq + ds, seqused_ptr, kv_sample_stride, 1.0 / math.sqrt(DEC_HD),
+                self._skinny_attn_scratch.ptr.value, self._skinny_attn_counters.ptr.value,
+                pdl, stream), "attention")
+        elif dec_o_ptr_fn is not None:
+            dec_o_ptr = dec_o_ptr_fn()
+        else:
+            dec_o_ptr = self.attn.run("decoder", i, q_seq=ds, kv_seq=enc_seq + ds, stream=stream)
+
+        # Output projection (BF16 attention output quantized on load) ->
+        # gated residual + adaptive norm -> NVFP4 for gate_up.
+        w, wsf, wgs = Wq[o_name]
+        cfg, splits = self._dec_fp4_shape(DEC_D, DEC_NH * DEC_HD)
+        _check(fvk.nvfp4_skinny_gemm_bf16_act(dec_o_ptr, gs_o, w, wsf, part, m, DEC_D,
+                                              DEC_NH * DEC_HD, cfg, pdl, stream), "o gemm")
+        _check(fvk.pi05_dec_fp4_residual_ada_norm(
+            part, splits, gs_o, wgs, x_ptr, gate, ones,
+            self._style_slice_ptr("decoder_style_ffn", step, i),
+            act, act_sf, gs_gu, gate, m, DEC_D, 1e-6, pdl, stream), "o norm")
+
+        # gate_up -> GeGLU -> NVFP4 for down.
+        w, wsf, wgs = Wq[gu_name]
+        cfg, splits = self._dec_fp4_shape(2 * DEC_H, DEC_D)
+        _check(fvk.nvfp4_skinny_gemm(act, act_sf, w, wsf, part, m, 2 * DEC_H, DEC_D, cfg, pdl, stream),
+               "gate_up gemm")
+        _check(fvk.pi05_dec_fp4_gate_gelu(part, splits, gs_gu, wgs, act_large, act_sf_large,
+                                          m, DEC_H, gs_down, pdl, stream), "geglu")
+
+        # down -> gated residual + next layer's adaptive norm (NVFP4), or the
+        # final adaptive norm (BF16 into x_normed_buf) on the last layer.
+        w, wsf, wgs = Wq[down_name]
+        cfg, splits = self._dec_fp4_shape(DEC_D, DEC_H)
+        _check(fvk.nvfp4_skinny_gemm(act_large, act_sf_large, w, wsf, part, m, DEC_D, DEC_H, cfg, pdl, stream),
+               "down gemm")
+        if i < DEC_L - 1:
+            next_gs = self._fp8_static_scale_ptr(f"decoder_attn_qkv_w_{i + 1}")
+            _check(fvk.pi05_dec_fp4_residual_ada_norm(
+                part, splits, gs_down, wgs, x_ptr, gate, ones,
+                self._style_slice_ptr("decoder_style_attn", step, i + 1),
+                act, act_sf, next_gs, gate, m, DEC_D, 1e-6, pdl, stream), "down norm")
+        else:
+            _check(fvk.pi05_dec_skinny_residual_ada_norm(
+                part, splits, gs_down, wgs, x_ptr, gate, ones,
+                self._style_slice_ptr("decoder_style_final", step),
+                0, x_normed, 0, gate, m, DEC_D, 1e-6, pdl, stream), "final norm")
+
+    # ══════════════════════════════════════════════════════════════════
+    #   NVFP4 prefix GEMMs (sm_120a)
+    # ══════════════════════════════════════════════════════════════════
+
+    def _init_ffn_nvfp4(self, precision: str) -> bool:
+        precision = (precision or "fp8").lower()
+        if precision == "fp8":
+            return False
+        if precision != "nvfp4":
+            raise ValueError(f"prefix_precision must be fp8 or nvfp4, got {precision!r}")
+        if not self.use_fp8:
+            raise ValueError("prefix_precision='nvfp4' needs the FP8 pipeline (use_fp8=True)")
+        table = self.weights.get("ffn_nvfp4") or {}
+        if len(table.get("vis", ())) < self.vision_num_layers or len(table.get("enc", ())) < ENC_L:
+            raise RuntimeError("prefix_precision='nvfp4' but the frontend provided no NVFP4 FFN weights")
+        for fn in ("nvfp4_norm_quant", "nvfp4_gemm_bias_gelu_fp4out", "nvfp4_gemm_geglu_fold_fp4out",
+                   "nvfp4_gemm_bias_res_bf16out", "fp4_swiglu_even_col_compact_v2"):
+            if not hasattr(self.fvk, fn):
+                raise RuntimeError(f"prefix_precision='nvfp4' needs a GPU_ARCH=120 build ({fn} missing)")
+        # SigLIP attention projections run NVFP4 too; the Gemma ones stay FP8
+        # (4-bit Q/K at head_dim 256 costs ~0.2 action cosine on real frames).
+        self._vis_attn_fp4 = "qkv" in table["vis"][0]
+        self._enc_o_fp4 = "o" in table["enc"][0]
+        self._ffn_fp4_rows = 0
+        self._ffn_fp4_ready = False
+        self._ffn_fp4_one = CudaBuffer.from_numpy(np.ones(1, dtype=np.float32))
+        # Every GEMM alpha / output global scale of the tier lives in one
+        # persistent device array: the captured graphs read it at run time,
+        # so _ffn_fp4_finalize can rewrite it in place (weight reload).
+        keys = [("vis", i, f) for i in range(self.vision_num_layers) for f in ("qkv", "o", "up", "down", "nc")]
+        keys += [("enc", i, f) for i in range(ENC_L) for f in ("gate", "up", "down", "nc")]
+        if self._enc_o_fp4:
+            keys += [("enc_o", i, f) for i in range(ENC_L) for f in ("gs", "alpha")]
+        self._ffn_fp4_slot = {k: n for n, k in enumerate(keys)}
+        self._ffn_fp4_scalars = CudaBuffer.device_zeros(len(keys), np.float32)
+        self._ffn_fp4_zero_bias = CudaBuffer.device_zeros(ENC_D, BF16)
+        self._ffn_fp4_ensure(max(self.vision_seq, self.encoder_seq_len))
+        return True
+
+    _VIS_H_PAD = (VIS_H + 127) // 128 * 128
+
+    def _ffn_fp4_ensure(self, rows: int) -> None:
+        """NVFP4 FFN operand scratch for up to ``rows`` rows (before capture):
+        separate SigLIP and encoder buffers, rows padded to the 128-row tile
+        of the NVFP4-output epilogues and zero-initialized."""
+        if rows <= self._ffn_fp4_rows:
+            return
+        mp = (rows + 127) // 128 * 128
+        sfb = self.fvk.nvfp4_sf_bytes
+        B = self.bufs
+        for key, cols in (("ffn4_vis_x", VIS_D), ("ffn4_vis_h", self._VIS_H_PAD),
+                          ("ffn4_enc_x", ENC_D), ("ffn4_enc_h", ENC_H)):
+            B[key] = CudaBuffer.device_zeros(mp * cols // 2, FP8)
+            B[key + "_sf"] = CudaBuffer.device_zeros(sfb(mp, cols), FP8)
+        B["ffn4_enc_fold"] = CudaBuffer.device_zeros(mp * ENC_H, FP8)   # [mp, 2H] e2m1
+        self._ffn_fp4_rows = rows
+
+    def _ffn_fp4_finalize(self) -> None:
+        """Write the tier's scalars into the persistent device array.
+
+        Static global scales of the down-projection inputs (the GELU /
+        GeGLU outputs, whose range reaches 1e4 in late Gemma layers) come
+        from the FP8 calibration: gs = amax / 448. They enter as the
+        producing epilogue's norm constant (1 / gs) and the down GEMM's
+        alpha (gs * weight scale). The first-GEMM inputs are normalized rows
+        and run with global scale 1, so their alpha is the weight scale."""
+        if self._ffn_fp4_ready:
+            return
+        if not self.fp8_calibrated:
+            raise RuntimeError("the NVFP4 FFN tier needs the FP8 calibration first")
+        table = self.weights["ffn_nvfp4"]
+        vals = np.zeros(len(self._ffn_fp4_slot), dtype=np.float32)
+
+        def put(key, v):
+            if key in self._ffn_fp4_slot:
+                vals[self._ffn_fp4_slot[key]] = v
+
+        def act_gs(name):
+            buf = self.fp8_act_scales.get(name)
+            if buf is None:
+                raise RuntimeError(f"no FP8 calibration scale for {name}")
+            return max(float(buf.download_new((1,), np.float32)[0]), 1e-12)
+
+        # the last encoder layer stops at its K/V write unless the prefix is exported
+        n_enc = ENC_L if self.prefix_export else ENC_L - 1
+        for i in range(self.vision_num_layers):
+            t = table["vis"][i]
+            gs = act_gs(f"vision_ffn_down_w_{i}")
+            put(("vis", i, "qkv"), t["qkv"][2]); put(("vis", i, "o"), t["o"][2]); put(("vis", i, "up"), t["up"][2])
+            put(("vis", i, "down"), gs * t["down"][2]); put(("vis", i, "nc"), 1.0 / gs)
+        for i in range(n_enc):
+            t = table["enc"][i]
+            gs = act_gs(f"encoder_ffn_down_w_{i}")
+            put(("enc", i, "gate"), t["gate_up"][2]); put(("enc", i, "up"), t["gate_up"][3])
+            put(("enc", i, "down"), gs * t["down"][2]); put(("enc", i, "nc"), 1.0 / gs)
+            if self._enc_o_fp4:
+                # attention output -> NVFP4 with the static gs of its FP8 calibration
+                go = act_gs(f"encoder_attn_o_w_{i}")
+                put(("enc_o", i, "gs"), go); put(("enc_o", i, "alpha"), go * t["o"][2])
+        self._ffn_fp4_scalars.upload(vals)
+        self._ffn_fp4_ready = True
+
+    def _ffn_fp4_refresh(self) -> None:
+        """After a weight reload: rewrite the scalars the captured graphs read
+        (no re-capture). Before the first calibration they are written when
+        the graph is recorded."""
+        self._ffn_fp4_ready = False
+        if self.fp8_calibrated:
+            self._ffn_fp4_finalize()
+
+    def _ffn_fp4_s(self, key) -> int:
+        """Device pointer of one tier scalar."""
+        return self._ffn_fp4_scalars.ptr.value + 4 * self._ffn_fp4_slot[key]
+
+    def _ffn_fp4_check(self, rows: int, stream: int) -> None:
+        if rows > self._ffn_fp4_rows:
+            raise RuntimeError(f"NVFP4 FFN scratch sized for {self._ffn_fp4_rows} rows, got {rows}")
+        if not self._ffn_fp4_ready:
+            capturing = ctypes.c_int(0)
+            self._cudart.cudaStreamIsCapturing(ctypes.c_void_p(stream), ctypes.byref(capturing))
+            if capturing.value:
+                raise RuntimeError("NVFP4 FFN scales must be prepared before graph capture")
+            self._ffn_fp4_finalize()
+
+    def _vision_attn_nvfp4(self, i: int, m: int, x_ptr: int, qkv_ptr: int, split_fn, attn_fn,
+                           stream: int, o_ptr: int = 0, views: int = 0) -> None:
+        """x += attn(LayerNorm(x)) on NVFP4: pre-attn LayerNorm -> e2m1, QKV
+        GEMM with the bias in its epilogue, attention, attention output ->
+        e2m1, O GEMM with bias and residual in its epilogue. With ``o_ptr``
+        the attention reads the per-view heads straight from the QKV rows
+        (``fused_qkv_attention``, into o_ptr); otherwise ``split_fn`` lays
+        the heads out and ``attn_fn`` runs the backend attention."""
+        self._ffn_fp4_check(m, stream)
+        fvk, W, B = self.fvk, self.weights, self.bufs
+        t = W["ffn_nvfp4"]["vis"][i]
+        x4, x4sf = B["ffn4_vis_x"].ptr.value, B["ffn4_vis_x_sf"].ptr.value
+        one = self._ffn_fp4_one.ptr.value
+
+        def _ck(rc, what):
+            if rc != 0:
+                raise RuntimeError(f"SigLIP NVFP4 attention {what} layer {i} failed: status {rc}")
+
+        _ck(fvk.nvfp4_norm_quant(x_ptr, W["vision_pre_attn_norm_w"][i], W["vision_pre_attn_norm_b"][i], 0, 1e-5,
+                                 x4, x4sf, one, m, VIS_D, stream), "norm")
+        w, sf, _ = t["qkv"]
+        _ck(fvk.nvfp4_gemm_bias_res_bf16out(x4, w, x4sf, sf, W["vision_attn_qkv_b"][i], 0, qkv_ptr,
+                                            m, 3 * VIS_D, VIS_D, self._ffn_fp4_s(("vis", i, "qkv")), 0.0, 0,
+                                            stream), "qkv")
+        if o_ptr and hasattr(fvk, "fused_qkv_attention"):
+            _ck(fvk.fused_qkv_attention(1, qkv_ptr, qkv_ptr + 2 * VIS_D, qkv_ptr + 4 * VIS_D, 3 * VIS_D, 0, 0, 0,
+                                        0, 0, o_ptr, VIS_D, views, m // views, VIS_NH, VIS_HD, VIS_HD ** -0.5,
+                                        stream), "attention")
+        else:
+            split_fn()
+            o_ptr = attn_fn()
+        _ck(fvk.nvfp4_quant(o_ptr, VIS_D, x4, x4sf, one, m, VIS_D, stream), "o quant")
+        w, sf, _ = t["o"]
+        _ck(fvk.nvfp4_gemm_bias_res_bf16out(x4, w, x4sf, sf, W["vision_attn_o_b"][i], x_ptr, x_ptr,
+                                            m, VIS_D, VIS_D, self._ffn_fp4_s(("vis", i, "o")), 1.0, 0, stream), "o")
+
+    def _vision_ffn_nvfp4(self, i: int, m: int, x_ptr: int, stream: int) -> None:
+        """x += FFN(LayerNorm(x)) on NVFP4: LayerNorm -> e2m1, up GEMM with
+        bias + tanh-GELU -> e2m1 in its epilogue, down GEMM with bias and the
+        residual add in its epilogue (in place on x)."""
+        self._ffn_fp4_check(m, stream)
+        fvk, W, B = self.fvk, self.weights, self.bufs
+        t = W["ffn_nvfp4"]["vis"][i]
+        mp = (m + 127) // 128 * 128
+        hp = self._VIS_H_PAD
+        x4, x4sf = B["ffn4_vis_x"].ptr.value, B["ffn4_vis_x_sf"].ptr.value
+        h4, h4sf = B["ffn4_vis_h"].ptr.value, B["ffn4_vis_h_sf"].ptr.value
+
+        def _ck(rc, what):
+            if rc != 0:
+                raise RuntimeError(f"SigLIP NVFP4 FFN {what} layer {i} failed: status {rc}")
+
+        _ck(fvk.nvfp4_norm_quant(x_ptr, W["vision_pre_ffn_norm_w"][i], W["vision_pre_ffn_norm_b"][i], 0, 1e-5,
+                                 x4, x4sf, self._ffn_fp4_one.ptr.value, m, VIS_D, stream), "norm")
+        up_w, up_sf, _ = t["up"]
+        _ck(fvk.nvfp4_gemm_bias_gelu_fp4out(x4, up_w, x4sf, up_sf, t["up_b"], h4, h4sf, mp, hp, VIS_D,
+                                            self._ffn_fp4_s(("vis", i, "up")), self._ffn_fp4_s(("vis", i, "nc")),
+                                            stream), "up")
+        dn_w, dn_sf, _ = t["down"]
+        _ck(fvk.nvfp4_gemm_bias_res_bf16out(h4, dn_w, h4sf, dn_sf, W["vision_ffn_down_b"][i], x_ptr, x_ptr,
+                                            m, VIS_D, hp, self._ffn_fp4_s(("vis", i, "down")), 1.0, 0, stream),
+            "down")
+
+    def _encoder_ffn_nvfp4(self, i: int, m: int, x_ptr: int, x_norm_ptr: int, stream: int) -> None:
+        """x += x_norm (the attention projection), then x_norm = FFN(RMS(x))
+        on NVFP4: residual + RMSNorm -> e2m1, gate|up GEMM with the GeGLU and
+        the e2m1 quantization in its epilogue, even-column compaction, down
+        GEMM (stream-K). The next layer's fused RMSNorm adds x_norm back."""
+        self._ffn_fp4_check(m, stream)
+        fvk, B = self.fvk, self.bufs
+        t = self.weights["ffn_nvfp4"]["enc"][i]
+        mp = (m + 127) // 128 * 128
+        x4, x4sf = B["ffn4_enc_x"].ptr.value, B["ffn4_enc_x_sf"].ptr.value
+        h4, h4sf = B["ffn4_enc_h"].ptr.value, B["ffn4_enc_h_sf"].ptr.value
+        fold = B["ffn4_enc_fold"].ptr.value
+
+        def _ck(rc, what):
+            if rc != 0:
+                raise RuntimeError(f"Gemma NVFP4 FFN {what} layer {i} failed: status {rc}")
+
+        _ck(fvk.nvfp4_norm_quant(x_ptr, 0, 0, 1, 1e-6, x4, x4sf, self._ffn_fp4_one.ptr.value, m, ENC_D, stream,
+                                 residual=x_norm_ptr), "residual norm")
+        gu_w, gu_sf = t["gate_up"][:2]
+        _ck(fvk.nvfp4_gemm_geglu_fold_fp4out(x4, gu_w, x4sf, gu_sf, fold, h4sf, mp, 2 * ENC_H, ENC_D,
+                                             self._ffn_fp4_s(("enc", i, "gate")), self._ffn_fp4_s(("enc", i, "up")),
+                                             self._ffn_fp4_s(("enc", i, "nc")), stream), "gate_up")
+        fvk.fp4_swiglu_even_col_compact_v2(fold, h4, m, ENC_H, stream)
+        dn_w, dn_sf, _ = t["down"]
+        _ck(fvk.nvfp4_gemm_bias_res_bf16out(h4, dn_w, h4sf, dn_sf, self._ffn_fp4_zero_bias.ptr.value, 0, x_norm_ptr,
+                                            m, ENC_D, ENC_H, self._ffn_fp4_s(("enc", i, "down")), 0.0, 1, stream),
+            "down")
+
     def _fp8_gemm(self, act_bf16_ptr: int, act_n: int, weight_name: str,
                   out_bf16_ptr: int, M: int, N: int, K: int, stream: int) -> None:
         """FP8 GEMM path: dynamic-quantize activation → FP8 matmul → BF16 out.
@@ -932,11 +1600,13 @@ class Pi05Pipeline:
         # Layer-0 pre-attn LayerNorm runs here (the rest are fused into
         # the prior layer's post-FFN bias_residual, so each iteration
         # arrives with vision_x_norm already containing LN of vision_x).
-        fvk.layer_norm(
-            B["vision_x"].ptr.value,
-            W["vision_pre_attn_norm_w"][0], W["vision_pre_attn_norm_b"][0],
-            B["vision_x_norm"].ptr.value,
-            seq, VIS_D, 1e-5, stream=stream)
+        # The NVFP4 layers run their own norm straight to e2m1.
+        if not (self._ffn_fp4 and self._vis_attn_fp4 and use_fp8 and self.fp8_calibrated):
+            fvk.layer_norm(
+                B["vision_x"].ptr.value,
+                W["vision_pre_attn_norm_w"][0], W["vision_pre_attn_norm_b"][0],
+                B["vision_x_norm"].ptr.value,
+                seq, VIS_D, 1e-5, stream=stream)
 
         last = self.vision_num_layers - 1
         for i in range(self.vision_num_layers):
@@ -971,6 +1641,19 @@ class Pi05Pipeline:
         attn_ptrs = self._attn_ptrs
         use_int8_vis = self.use_int8_vision
         use_int8_vis_static = self.use_int8_vision_static
+
+        if self._ffn_fp4 and self._vis_attn_fp4 and use_fp8 and self.fp8_calibrated:
+            # Whole layer on NVFP4: the pre-attn norm runs here (vision_x_norm
+            # is not used), the next layer runs its own.
+            x_ptr = B["vision_x"].ptr.value
+            self._vision_attn_nvfp4(
+                i, seq, x_ptr, B["vision_QKV"].ptr.value,
+                lambda: fvk.qkv_split(B["vision_QKV"].ptr.value, attn_ptrs["vis_Q"], attn_ptrs["vis_K"],
+                                      attn_ptrs["vis_V"], seq, VIS_D, VIS_D, VIS_D, stream=stream),
+                lambda: self.attn.run("siglip", i, q_seq=VIS_SEQ_PER_VIEW, stream=stream), stream,
+                o_ptr=self.attn._vis_O72.data_ptr(), views=seq // VIS_SEQ_PER_VIEW)
+            self._vision_ffn_nvfp4(i, seq, x_ptr, stream)
+            return
 
         # QKV GEMM (static INT8 / dynamic INT8 / FP8 / BF16) → vision_QKV
         if use_int8_vis_static:
@@ -1036,6 +1719,23 @@ class Pi05Pipeline:
                 vis_o_ptr, W["vision_attn_o_w"][i],
                 B["vision_x_norm"].ptr.value,
                 seq, VIS_D, VIS_D, stream=stream)
+        if (self._ffn_fp4 and use_fp8 and self.fp8_calibrated
+                and not use_int8_vis and not use_int8_vis_static):
+            # x += attn_out + o_bias, then the NVFP4 FFN updates x in place;
+            # the next layer's pre-attn LayerNorm feeds its FP8 QKV.
+            fvk.bias_residual(
+                B["vision_x"].ptr.value, B["vision_x_norm"].ptr.value,
+                W["vision_attn_o_b"][i], seq, VIS_D, stream=stream)
+            self._vision_ffn_nvfp4(i, seq, B["vision_x"].ptr.value, stream)
+            if not is_last:
+                fvk.layer_norm(
+                    B["vision_x"].ptr.value,
+                    W["vision_pre_attn_norm_w"][i + 1],
+                    W["vision_pre_attn_norm_b"][i + 1],
+                    B["vision_x_norm"].ptr.value,
+                    seq, VIS_D, 1e-5, stream=stream)
+            return
+
         # x += x_norm + o_bias; x_norm = LayerNorm(x).
         # INT8 path uses the fused bf16-strict kernel; default BF16/FP8
         # path keeps the un-fused upstream pair so SM89/SM120 numerics
@@ -1282,16 +1982,31 @@ class Pi05Pipeline:
             seq, ENC_NH * ENC_HD, ENC_NKV * ENC_HD, ENC_NKV * ENC_HD,
             ENC_HD, stream=stream)
 
-        if i == ENC_L - 1:
+        if i == ENC_L - 1 and not self.prefix_export:
             # Last layer: no post-attn projection/FFN needed — encoder output is
             # the K/V cache which the decoder reads. Skip to next phase.
+            # With prefix_export the layer runs to completion so the exported
+            # hidden state is the true final residual stream.
             return
 
         # B2: Attention (GQA) — returns output pointer (no copy).
         enc_o_ptr = self.attn.run("encoder", i, q_seq=seq, stream=stream)
 
-        # B3: Attn output projection → x_norm
-        if use_int8_enc:
+        # B3: Attn output projection → x_norm (NVFP4 when the frontend
+        # quantized it: FLASHRT_PI05_ENC_O_NVFP4=1, ~1% faster, action cosine
+        # min 0.9990 vs 0.9992 on the LIBERO eval frames)
+        if fused and self._ffn_fp4 and self._enc_o_fp4 and self.fp8_calibrated:
+            self._ffn_fp4_check(seq, stream)
+            x4, x4sf = B["ffn4_enc_x"].ptr.value, B["ffn4_enc_x_sf"].ptr.value
+            o_w, o_sf, _ = self.weights["ffn_nvfp4"]["enc"][i]["o"]
+            rc = fvk.nvfp4_quant(enc_o_ptr, ENC_D, x4, x4sf, self._ffn_fp4_s(("enc_o", i, "gs")), seq, ENC_D, stream)
+            if rc == 0:
+                rc = fvk.nvfp4_gemm_bias_res_bf16out(x4, o_w, x4sf, o_sf, self._ffn_fp4_zero_bias.ptr.value, 0,
+                                                     B["encoder_x_norm"].ptr.value, seq, ENC_D, ENC_D,
+                                                     self._ffn_fp4_s(("enc_o", i, "alpha")), 0.0, 1, stream)
+            if rc != 0:
+                raise RuntimeError(f"Gemma NVFP4 attention output layer {i} failed: status {rc}")
+        elif use_int8_enc:
             self._enc_int8_gemm(
                 enc_o_ptr, seq * ENC_D,
                 f"encoder_attn_o_w_{i}",
@@ -1308,6 +2023,12 @@ class Pi05Pipeline:
                 enc_o_ptr, W["encoder_attn_o_w"][i],
                 B["encoder_x_norm"].ptr.value,
                 seq, ENC_D, ENC_D, stream=stream)
+
+        if fused and self._ffn_fp4:
+            # NVFP4 FFN: x += x_norm, x_norm = FFN(RMS(x)); the next layer's
+            # fused B1 adds x_norm back (no B5 in fused mode).
+            self._encoder_ffn_nvfp4(i, seq, B["encoder_x"].ptr.value, B["encoder_x_norm"].ptr.value, stream)
+            return
 
         # B4: (residual_add + RMSNorm) fused → INT8 gate GEMM + SiLU-gated up GEMM
         if use_int8_enc:
@@ -1464,41 +2185,106 @@ class Pi05Pipeline:
             for step in range(self.num_steps):
                 self._fp8_current_decoder_step = step
                 self._copy_rtc_prefix(rtc_prefix_len, stream)
-                # C0: Action input projection: noise (ds, 32) → decoder_x (ds, 1024)
-                gemm.bf16_nn(
-                    B["diffusion_noise"].ptr.value,
-                    W["decoder_action_in_proj_w"],
-                    B["decoder_x"].ptr.value,
-                    ds, DEC_D, ACTION_DIM, stream=stream)
-                self._bias_add_bf16(
-                    B["decoder_x"].ptr.value, W["decoder_action_in_proj_b"],
-                    ds, DEC_D, stream)
+                skinny_step = fused and self._skinny
+                if skinny_step and self._dec_fp4:
+                    # C0 + C1 of layer 0 in one launch, the norm emitting NVFP4.
+                    rc = fvk.pi05_dec_fp4_action_in_norm(
+                        B["diffusion_noise"].ptr.value,
+                        W["decoder_action_in_proj_w"], W["decoder_action_in_proj_b"],
+                        B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
+                        self._style_slice_ptr("decoder_style_attn", step, 0),
+                        B["dec_act_fp8"].ptr.value, B["dec_act_sf"].ptr.value, B["gate_buf"].ptr.value,
+                        self._fp8_static_scale_ptr("decoder_attn_qkv_w_0"),
+                        ds, 1e-6, self._skinny_pdl, stream)
+                    if rc != 0:
+                        raise RuntimeError(f"NVFP4 decoder action_in failed: cudaError {rc}")
+                elif skinny_step:
+                    # C0 + C1 of layer 0 in one launch: action input
+                    # projection with bias into the residual stream, then
+                    # the first adaptive norm to FP8.
+                    rc = fvk.pi05_dec_skinny_action_in_norm(
+                        B["diffusion_noise"].ptr.value,
+                        W["decoder_action_in_proj_w"], W["decoder_action_in_proj_b"],
+                        B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
+                        self._style_slice_ptr("decoder_style_attn", step, 0),
+                        B["dec_act_fp8"].ptr.value, B["gate_buf"].ptr.value,
+                        self._fp8_static_scale_ptr("decoder_attn_qkv_w_0"),
+                        ds, 1e-6, self._skinny_pdl, stream)
+                    if rc != 0:
+                        raise RuntimeError(f"skinny decoder action_in failed: cudaError {rc}")
+                else:
+                    # C0: Action input projection: noise (ds, 32) → decoder_x (ds, 1024)
+                    gemm.bf16_nn(
+                        B["diffusion_noise"].ptr.value,
+                        W["decoder_action_in_proj_w"],
+                        B["decoder_x"].ptr.value,
+                        ds, DEC_D, ACTION_DIM, stream=stream)
+                    self._bias_add_bf16(
+                        B["decoder_x"].ptr.value, W["decoder_action_in_proj_b"],
+                        ds, DEC_D, stream)
 
                 # 18 decoder layers
                 for i in range(DEC_L):
-                    skip_c1 = (fused or self.use_int8_decoder) and i > 0
+                    skip_c1 = ((fused or self.use_int8_decoder) and i > 0) or skinny_step
                     self._decoder_layer(i, step, enc_seq, ds, skip_c1, stream)
 
-                # C8: Final AdaRMSNorm + output projection
-                fvk.ada_rms_norm_style(
-                    B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
-                    self._style_slice_ptr("decoder_style_final", step),
-                    B["x_normed_buf"].ptr.value, B["gate_buf"].ptr.value,
-                    ds, DEC_D, 1e-6, stream=stream)
-                gemm.bf16_nn(
-                    B["x_normed_buf"].ptr.value,
-                    W["decoder_action_out_proj_w"],
-                    B["decoder_action_buf"].ptr.value,
-                    ds, ACTION_DIM, DEC_D, stream=stream)
-                self._bias_add_bf16(
-                    B["decoder_action_buf"].ptr.value,
-                    W["decoder_action_out_proj_b"],
-                    ds, ACTION_DIM, stream)
-                # noise += action_buf (weights pre-scaled by -1/num_steps by frontend)
-                fvk.residual_add(
-                    B["diffusion_noise"].ptr.value,
-                    B["decoder_action_buf"].ptr.value,
-                    ds * ACTION_DIM, stream=stream)
+                if skinny_step:
+                    # C8 in one launch: output projection with bias, the
+                    # trace copies, and the in-place Euler update.
+                    trace_x = trace_delta = 0
+                    if self.denoise_trace:
+                        off = step * ds * ACTION_DIM * 2
+                        trace_x = B["denoise_trace_x"].ptr.value + off
+                        trace_delta = B["denoise_trace_delta"].ptr.value + off
+                    if self.sde:
+                        rc = fvk.pi05_dec_skinny_action_out_residual_sde(
+                            B["x_normed_buf"].ptr.value,
+                            W["decoder_action_out_proj_w"], W["decoder_action_out_proj_b"],
+                            B["decoder_action_buf"].ptr.value, B["diffusion_noise"].ptr.value,
+                            trace_x, trace_delta, *self._sde_step_ptrs(step, ds),
+                            ds, self._skinny_pdl, stream)
+                    else:
+                        rc = fvk.pi05_dec_skinny_action_out_residual(
+                            B["x_normed_buf"].ptr.value,
+                            W["decoder_action_out_proj_w"], W["decoder_action_out_proj_b"],
+                            B["decoder_action_buf"].ptr.value, B["diffusion_noise"].ptr.value,
+                            trace_x, trace_delta, ds, self._skinny_pdl, stream)
+                    if rc != 0:
+                        raise RuntimeError(f"skinny decoder action_out failed: cudaError {rc}")
+                else:
+                    # C8: Final AdaRMSNorm + output projection
+                    fvk.ada_rms_norm_style(
+                        B["decoder_x"].ptr.value, self._rms_ones_dec.ptr.value,
+                        self._style_slice_ptr("decoder_style_final", step),
+                        B["x_normed_buf"].ptr.value, B["gate_buf"].ptr.value,
+                        ds, DEC_D, 1e-6, stream=stream)
+                    gemm.bf16_nn(
+                        B["x_normed_buf"].ptr.value,
+                        W["decoder_action_out_proj_w"],
+                        B["decoder_action_buf"].ptr.value,
+                        ds, ACTION_DIM, DEC_D, stream=stream)
+                    self._bias_add_bf16(
+                        B["decoder_action_buf"].ptr.value,
+                        W["decoder_action_out_proj_b"],
+                        ds, ACTION_DIM, stream)
+                    if self.denoise_trace:
+                        self._record_denoise_step(
+                            step, B["diffusion_noise"], B["decoder_action_buf"],
+                            ds, stream)
+                    # noise += action_buf (weights pre-scaled by -1/num_steps by frontend)
+                    if self.sde:
+                        eps_ptr, sigma_ptr = self._sde_step_ptrs(step, ds)
+                        rc = fvk.pi05_sde_residual_add(
+                            B["diffusion_noise"].ptr.value,
+                            B["decoder_action_buf"].ptr.value,
+                            eps_ptr, sigma_ptr, ds * ACTION_DIM, stream)
+                        if rc != 0:
+                            raise RuntimeError(f"pi05_sde_residual_add failed: cudaError {rc}")
+                    else:
+                        fvk.residual_add(
+                            B["diffusion_noise"].ptr.value,
+                            B["decoder_action_buf"].ptr.value,
+                            ds * ACTION_DIM, stream=stream)
                 self._copy_rtc_prefix(rtc_prefix_len, stream)
         finally:
             self._fp8_current_decoder_step = prev_decoder_step
@@ -1512,6 +2298,9 @@ class Pi05Pipeline:
         B = self.bufs
         attn_ptrs = self._attn_ptrs
         fused = self.use_fp8_decoder and self.fp8_calibrated
+        if fused and self._skinny:
+            self._decoder_layer_skinny(i, step, enc_seq, ds, skip_c1, stream)
+            return
 
         # C1: AdaRMSNorm with style modulation → FP8 (fused) or BF16
         qkv_name = f"decoder_attn_qkv_w_{i}"
@@ -1764,6 +2553,8 @@ class Pi05Pipeline:
         self._copy_lang_embeds_to_encoder_x(stream=stream)
         self.vision_encoder(stream)
         self.transformer_encoder(stream)
+        if self.prefix_export:
+            self._export_prefix_hidden(stream)
         self.transformer_decoder(stream)
 
     def calibrate_fp8(self) -> None:
@@ -1842,7 +2633,7 @@ class Pi05Pipeline:
                     B[out_key].ptr.value,
                     M_val, N_val, K_val)
 
-        # Vision FP8 shapes
+        # Vision FP8 shapes (the NVFP4 prefix tier does not use them)
         if self.use_fp8 and self.fp8_calibrated and "vision_attn_qkv_w_0" in self.weights.get("fp8", {}):
             for name_prefix, M_val, N_val, K_val, out_key in [
                 ("vision_attn_qkv_w_0", vs, 3 * VIS_D, VIS_D, "vision_QKV"),
@@ -2003,6 +2794,8 @@ class Pi05Pipeline:
         if self.use_fp8 and not self.fp8_calibrated:
             self.calibrate_fp8()
         self.autotune_gemms()
+        if self._ffn_fp4:
+            self._ffn_fp4_finalize()
 
         self._graph = CUDAGraph()
         if external_stream_int is None:
@@ -2072,6 +2865,120 @@ class Pi05Pipeline:
     def input_rtc_prev_action_chunk_buf(self) -> CudaBuffer:
         """Optional RTC-prefix input: previous raw action chunk (chunk, 32)."""
         return self.bufs["rtc_prev_action_chunk"]
+
+    # ── Denoise trace (optional, construction-time) ─────────────────
+
+    def _allocate_denoise_trace_buffers(self, B: dict, rows: int,
+                                        suffix: str = "") -> None:
+        """Allocate ``(num_steps, rows, 32)`` bf16 slots for x_s and delta_s."""
+        n = self.num_steps * int(rows) * ACTION_DIM
+        B["denoise_trace_x" + suffix] = CudaBuffer.device_empty(n, BF16)
+        B["denoise_trace_delta" + suffix] = CudaBuffer.device_empty(n, BF16)
+
+    def _record_denoise_step(self, step: int, x_buf: CudaBuffer,
+                             delta_buf: CudaBuffer, rows: int, stream: int,
+                             suffix: str = "") -> None:
+        """Copy the step's pre-update state and increment into the trace.
+
+        Issued on ``stream`` right before the in-place Euler update, so
+        ``trace_x[step]`` is x_s and ``trace_delta[step]`` is the value
+        the update adds (``-v_s / num_steps`` for the flow-matching
+        schedule). Two device-to-device copies of ``rows * 32`` bf16;
+        captured into the CUDA graph like every other node.
+        """
+        nbytes = int(rows) * ACTION_DIM * 2
+        off = int(step) * nbytes
+        self.fvk.gpu_copy(
+            self.bufs["denoise_trace_x" + suffix].ptr.value + off,
+            x_buf.ptr.value, nbytes, stream)
+        self.fvk.gpu_copy(
+            self.bufs["denoise_trace_delta" + suffix].ptr.value + off,
+            delta_buf.ptr.value, nbytes, stream)
+
+    # ── Stochastic sampler buffers (optional, construction-time) ─────
+
+    def _allocate_sde_buffers(self, B: dict, rows: int, suffix: str = "") -> None:
+        """``(num_steps, rows, 32)`` bf16 per-step noise and, once per pipeline,
+        ``(num_steps,)`` fp32 sigmas; both zero so the sampler starts as the ODE."""
+        B["sde_eps" + suffix] = CudaBuffer.device_zeros(self.num_steps * int(rows) * ACTION_DIM, BF16)
+        if "sde_sigma" not in B:
+            B["sde_sigma"] = CudaBuffer.device_zeros(self.num_steps, FP32)
+
+    def _sde_step_ptrs(self, step: int, rows: int, suffix: str = "") -> tuple:
+        """Device pointers of step ``step``'s noise rows and sigma."""
+        eps = self.bufs["sde_eps" + suffix].ptr.value + int(step) * int(rows) * ACTION_DIM * 2
+        sigma = self.bufs["sde_sigma"].ptr.value + int(step) * 4
+        return eps, sigma
+
+    @property
+    def sde_eps_buf(self) -> CudaBuffer:
+        """Sampler input: per-step noise, ``(num_steps, chunk, 32)`` bf16."""
+        if not self.sde:
+            raise RuntimeError("pipeline was built without sde=True")
+        return self.bufs["sde_eps"]
+
+    @property
+    def sde_sigma_buf(self) -> CudaBuffer:
+        """Sampler input: per-step noise scale, ``(num_steps,)`` fp32."""
+        if not self.sde:
+            raise RuntimeError("pipeline was built without sde=True")
+        return self.bufs["sde_sigma"]
+
+    @property
+    def denoise_trace_x_buf(self) -> CudaBuffer:
+        """Trace output: per-step input state, ``(num_steps, chunk, 32)`` bf16."""
+        if not self.denoise_trace:
+            raise RuntimeError("pipeline was built without denoise_trace=True")
+        return self.bufs["denoise_trace_x"]
+
+    @property
+    def denoise_trace_delta_buf(self) -> CudaBuffer:
+        """Trace output: per-step increment, ``(num_steps, chunk, 32)`` bf16."""
+        if not self.denoise_trace:
+            raise RuntimeError("pipeline was built without denoise_trace=True")
+        return self.bufs["denoise_trace_delta"]
+
+    # ── Prefix hidden-state export (optional, construction-time) ────
+
+    def _export_prefix_hidden(self, stream: int, suffix: str = "",
+                              rows: int | None = None) -> None:
+        """Materialize the encoder's final hidden state into ``prefix_hidden``.
+
+        ``encoder_x`` holds the residual stream. Without the export the
+        last layer stops after its K/V projection (the decoder only
+        reads per-layer K/V), so the buffer would hold the state after
+        17 of 18 layers; with ``prefix_export`` the last layer runs to
+        completion. In the fused FP8 path the last layer's FFN output is
+        then left pending in ``encoder_x_norm`` (the next layer's fused
+        residual+norm would have added it), so the export adds it; on
+        the non-fused paths the residual is already applied. Issued on
+        ``stream`` after the encoder, inside the captured graph.
+        """
+        rows = self.encoder_seq_len if rows is None else int(rows)
+        n = rows * ENC_D
+        dst = self.bufs["prefix_hidden" + suffix]
+        self.fvk.gpu_copy(dst.ptr.value, self.bufs["encoder_x" + suffix].ptr.value,
+                          n * 2, stream)
+        if self.use_fp8 and self.fp8_calibrated:
+            self.fvk.residual_add(dst.ptr.value,
+                                  self.bufs["encoder_x_norm" + suffix].ptr.value,
+                                  n, stream=stream)
+
+    @property
+    def prefix_hidden_buf(self) -> CudaBuffer:
+        """Export: final encoder hidden state, ``(encoder_seq_len, ENC_D)`` bf16."""
+        if not self.prefix_export:
+            raise RuntimeError("pipeline was built without prefix_export=True")
+        return self.bufs["prefix_hidden"]
+
+    def denoise_timesteps(self) -> list[float]:
+        """Flow-matching time of each denoising step: ``1, 1-dt, ..., dt``.
+
+        Matches the sinusoidal time-embedding schedule the frontend
+        precomputes (``t_k = 1 + k * dt`` with ``dt = -1 / num_steps``).
+        """
+        dt = -1.0 / self.num_steps
+        return [1.0 + k * dt for k in range(self.num_steps)]
 
     @property
     def input_rtc_prefix_weights_buf(self) -> CudaBuffer:
@@ -2148,17 +3055,8 @@ class Pi05Pipeline:
             self._lang_embeds_buf.ptr,
             self._lang_embeds_buf.nbytes, 3, stream)  # D2D
 
-    def forward(self) -> int:
-        """Replay the captured graph (or fall back to ``run_pipeline``).
-
-        The frontend must have already written the inputs:
-            - ``input_images_buf``       (observation images)
-            - ``input_noise_buf``        (initial diffusion noise)
-            - language embeds via :meth:`set_language_embeds` (once per prompt)
-
-        After this returns, ``input_noise_buf`` contains the final actions.
-        Returns the device pointer of that buffer for the frontend to read.
-        """
+    def forward(self, stream: int | None = None) -> int:
+        """Replay the captured graph, or run the pipeline without a graph."""
         if self._graph is not None:
             if getattr(self, "_use_exec", False):
                 rc = self._exec_full.replay(0, self._exec_gs_id)
@@ -2168,20 +3066,13 @@ class Pi05Pipeline:
                 self._graph.replay(self._graph_stream)
             self._cudart.cudaStreamSynchronize(self._graph_stream)
         else:
-            self.run_pipeline(stream=0)
-            self._cudart.cudaDeviceSynchronize()
+            run_stream = 0 if stream is None else int(stream)
+            self.run_pipeline(stream=run_stream)
+            self._cudart.cudaStreamSynchronize(ctypes.c_void_p(run_stream))
         return self.bufs["diffusion_noise"].ptr.value
 
-    def forward_decode_only(self) -> int:
-        """Replay the decoder-only graph for temporal K/V caching.
-
-        Skips vision_encoder + transformer_encoder and runs only
-        transformer_decoder, reusing the encoder K/V cache from the last
-        full :meth:`forward` call. The frontend must write fresh noise into
-        ``input_noise_buf`` before calling this.
-
-        Returns the device pointer of ``diffusion_noise`` (final actions).
-        """
+    def forward_decode_only(self, stream: int | None = None) -> int:
+        """Replay the decoder-only graph, or run the decoder without a graph."""
         if hasattr(self, "_decoder_only_graph") and self._decoder_only_graph is not None:
             if getattr(self, "_use_exec", False):
                 rc = self._exec_dec.replay(0, self._exec_gs_id)
@@ -2191,8 +3082,9 @@ class Pi05Pipeline:
                 self._decoder_only_graph.replay(self._graph_stream)
             self._cudart.cudaStreamSynchronize(self._graph_stream)
         else:
-            self.transformer_decoder(stream=0)
-            self._cudart.cudaDeviceSynchronize()
+            run_stream = 0 if stream is None else int(stream)
+            self.transformer_decoder(stream=run_stream)
+            self._cudart.cudaStreamSynchronize(ctypes.c_void_p(run_stream))
         return self.bufs["diffusion_noise"].ptr.value
 
     def export_runtime(self, identity=None, extra_regions=None):
@@ -2207,7 +3099,8 @@ class Pi05Pipeline:
 
     def export_model_runtime(self, identity=None, extra_regions=None,
                              stage_plan="full", io="python",
-                             stage_plan_kwargs=None):
+                             stage_plan_kwargs=None, robot_action_dim=None,
+                             state_dim=None, native_overlay=None):
         """Package the captured pipeline as an ``frt_model_runtime_v1``.
 
         See :func:`flash_rt.models.pi05.runtime_export.export_model_runtime`
@@ -2217,4 +3110,7 @@ class Pi05Pipeline:
         return export_model_runtime(self, identity=identity,
                                     extra_regions=extra_regions,
                                     stage_plan=stage_plan, io=io,
-                                    stage_plan_kwargs=stage_plan_kwargs)
+                                    stage_plan_kwargs=stage_plan_kwargs,
+                                    robot_action_dim=robot_action_dim,
+                                    state_dim=state_dim,
+                                    native_overlay=native_overlay)

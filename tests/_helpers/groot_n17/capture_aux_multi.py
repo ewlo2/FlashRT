@@ -170,7 +170,13 @@ def _restore_hooks(state: dict) -> None:
 
 def _build_parsed(loader, policy, traj_idx: int, step_idx: int) -> dict:
     from gr00t.data.dataset.sharded_single_step_dataset import extract_step_data
-    from gr00t.eval.open_loop_eval import parse_observation_gr00t
+    try:
+        # Isaac-GR00T main (2026-09) exposes the shared inference parser here.
+        from gr00t.data.utils import parse_observation_gr00t
+    except ImportError:
+        # Keep the capture helper usable with the older revision used to create
+        # the original checked-in fixtures.
+        from gr00t.eval.open_loop_eval import parse_observation_gr00t
 
     traj = loader[traj_idx]
     data_point = extract_step_data(
@@ -197,6 +203,10 @@ def main():
                     help="comma-separated traj:step pairs")
     ap.add_argument("--seed", type=int, default=0,
                     help="deterministic noise seed (re-applied per sample)")
+    ap.add_argument("--views", type=int, default=None,
+                    help="keep only the first N camera views of the "
+                         "embodiment's video modality (default: all). Use "
+                         "1 to capture a single-camera fixture.")
     ap.add_argument("--out", required=True,
                     help="output .pt path (list of aux dicts)")
     args = ap.parse_args()
@@ -224,6 +234,18 @@ def main():
         embodiment_tag=EmbodimentTag.resolve(args.tag),
         model_path=ckpt, device="cuda:0",
     )
+    if args.views is not None:
+        # Restrict the video modality to the first N camera keys. Both the
+        # policy transforms and the episode loader must agree, so trim the
+        # shared ModalityConfig before the loader is built.
+        vid = policy.modality_configs["video"]
+        if args.views < 1 or args.views > len(vid.modality_keys):
+            raise ValueError(
+                f"--views must be in [1, {len(vid.modality_keys)}] for tag "
+                f"{args.tag}")
+        vid.modality_keys = list(vid.modality_keys[:args.views])
+        print(f"views:   {vid.modality_keys}")
+
     print("loading dataset ...", flush=True)
     loader = LeRobotEpisodeLoader(
         dataset_path=args.dataset,
@@ -243,7 +265,7 @@ def main():
             torch.manual_seed(args.seed)
             np.random.seed(args.seed)
             with torch.inference_mode():
-                policy.get_action(parsed)
+                actions, _info = policy.get_action(parsed)
         finally:
             _restore_hooks(state)
 
@@ -256,9 +278,17 @@ def main():
             "dit_step_input", "dit_step_output", "dit_step_temb",
         )
         entry = {k: captured[k] for k in keep if k in captured}
+        # Preserve the real observation state and the official policy result
+        # in the schema consumed by test_amd_groot_model.py.  This makes one
+        # capture usable for both set_prompt and the denormalized E2E gate;
+        # images stay out of the fixture because set_prompt consumes their
+        # derived pixel features above.
+        entry["inputs"] = {"state": parsed["state"]}
+        entry["actions"] = actions
         entry["_meta"] = {
             "traj": traj_idx, "step": step_idx, "seed": args.seed,
             "ckpt": ckpt, "tag": args.tag,
+            "video_keys": list(policy.modality_configs["video"].modality_keys),
         }
         for k, v in entry.items():
             if hasattr(v, "shape"):

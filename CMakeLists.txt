@@ -82,18 +82,38 @@ message(STATUS "Using gencode flag: ${GPU_GENCODE}")
 # SM86/87/89 share the same source instantiations; we emit arch-specific
 # codegen per target so Jetson Orin (SM87) is not forced through an
 # incompatible cubin. SM120 (5090) uses PTX JIT from
-# compute_80. Thor SM110 has its own attention path (fvk.attention_qkv_fp16
-# cuBLAS decomposed), hand-tuned for unified LPDDR memory — building
-# FA2 there would add ~10 MB to the .so and unused compile time.
+# compute_80.
+#
+# Thor SM110 was excluded on the grounds that it has its own attention path
+# (fvk.attention_qkv_fp16, cuBLAS decomposed) and that FA2 would cost ~10 MB
+# of .so for nothing. That trade does not survive a long prefill: the
+# decomposed path materialises an (S * heads, S_kv) score buffer, which is
+# 3.4 GB per layer at ten thousand tokens, and the model that needs it here
+# is bf16 at head_dim 256 -- one instantiation, not the twelve the size
+# estimate assumed. FA2_HDIMS/FA2_DTYPES are narrowed for this target below.
+#
+# It stays opt-in all the same: every other Thor model still uses its own
+# attention path and would only be paying the compile time and the binary, so
+# the target that wants it asks for it. Default OFF keeps a Thor build's
+# sources and symbols exactly what they were.
+option(FLASHRT_ENABLE_THOR_FA2
+       "Build the vendored FA2 attention kernels on Jetson AGX Thor (sm_110)" OFF)
+if(FLASHRT_ENABLE_THOR_FA2 AND NOT GPU_ARCH STREQUAL "110")
+  message(FATAL_ERROR
+    "FLASHRT_ENABLE_THOR_FA2 is the Thor (sm_110) FA2 gate; current "
+    "GPU_ARCH=${GPU_ARCH} decides FA2 by architecture and needs no flag.")
+endif()
 if(GPU_ARCH STREQUAL "80"  OR GPU_ARCH STREQUAL "86" OR
    GPU_ARCH STREQUAL "87"  OR
-   GPU_ARCH STREQUAL "89"  OR GPU_ARCH STREQUAL "120" OR
+   GPU_ARCH STREQUAL "89"  OR
+   (GPU_ARCH STREQUAL "110" AND FLASHRT_ENABLE_THOR_FA2) OR
+   GPU_ARCH STREQUAL "120" OR
    GPU_ARCH STREQUAL "121")
   set(ENABLE_FA2 ON)
   message(STATUS "FA2 in-SO attention: ENABLED (sm_${GPU_ARCH})")
 else()
   set(ENABLE_FA2 OFF)
-  message(STATUS "FA2 in-SO attention: DISABLED (Thor SM110 uses fvk.attention_qkv_fp16 cuBLAS path)")
+  message(STATUS "FA2 in-SO attention: DISABLED (sm_${GPU_ARCH})")
 endif()
 
 # SM80-family CUTLASS INT8 kernels used by the Jetson Orin SM87 Pi0.5 fast
@@ -138,6 +158,53 @@ set(FA2_HDIMS "64;96;128;256" CACHE STRING
 set(FA2_DTYPES "fp16;bf16" CACHE STRING
     "Semicolon-separated FA2 dtype instantiations to build. Pi0 uses fp16; pi0.5/groot use bf16.")
 
+# Thor runs one model family through FA2 -- Qwen3.6 full attention, bf16 at
+# head_dim 256 -- so the default there is that one instantiation rather than
+# the twelve-file matrix the RTX targets distribute. This is why enabling FA2
+# on this arch does not cost what the original exclusion assumed. Both remain
+# cache variables: an explicit -DFA2_HDIMS on the command line still wins.
+if(GPU_ARCH STREQUAL "110" AND ENABLE_FA2)
+  if(NOT DEFINED CACHE{FA2_HDIMS} OR FA2_HDIMS STREQUAL "64;96;128;256")
+    set(FA2_HDIMS "256" CACHE STRING "" FORCE)
+  endif()
+  if(NOT DEFINED CACHE{FA2_DTYPES} OR FA2_DTYPES STREQUAL "fp16;bf16")
+    set(FA2_DTYPES "bf16" CACHE STRING "" FORCE)
+  endif()
+endif()
+
+option(FLASHRT_ENABLE_NATIVE_CPP
+       "Build Python-free operation libraries for native C++ consumers" OFF)
+option(FLASHRT_BUILD_FA2_PYTHON_ADAPTER
+       "Build the vendored FA2 Python adapter when FA2 is available" ON)
+
+# Cosmos3 deployment kernels are model- and architecture-specific. Keep them
+# out of the shared modules unless the corresponding Thor path is requested.
+option(FLASHRT_ENABLE_COSMOS3_EDGE
+       "Build Cosmos3-Edge AV kernels and bindings for Jetson AGX Thor" OFF)
+option(FLASHRT_ENABLE_COSMOS3_REASONER
+       "Build Cosmos3 Reasoner kernels and bindings for Jetson AGX Thor" OFF)
+option(FLASHRT_ENABLE_ALPAMAYO15
+       "Build Alpamayo 1.5 kernels and bindings for Jetson AGX Thor" OFF)
+if(FLASHRT_ENABLE_ALPAMAYO15 AND NOT GPU_ARCH STREQUAL "110")
+  message(FATAL_ERROR
+    "Alpamayo 1.5 kernels require GPU_ARCH=110; current GPU_ARCH=${GPU_ARCH}. "
+    "Disable FLASHRT_ENABLE_ALPAMAYO15 for non-Thor builds.")
+endif()
+if((FLASHRT_ENABLE_COSMOS3_EDGE OR FLASHRT_ENABLE_COSMOS3_REASONER) AND
+   NOT GPU_ARCH STREQUAL "110")
+  message(FATAL_ERROR
+    "Cosmos3 kernels require GPU_ARCH=110; current GPU_ARCH=${GPU_ARCH}. "
+    "Disable FLASHRT_ENABLE_COSMOS3_EDGE/FLASHRT_ENABLE_COSMOS3_REASONER "
+    "for non-Thor builds.")
+endif()
+
+# Chameleon-7B model kernels: QK Norm/RoPE, SM87 INT8/INT4 GEMM + FHT/QuaRot,
+# FA2 FP16 causal instances, and SM100/110 causal FMHA libraries. Off by
+# default so unrelated builds pay no compile/link/symbol cost. Model-neutral
+# fp16 norm/quant/activation helpers stay in the common layer.
+option(FLASHRT_ENABLE_CHAMELEON
+       "Build Chameleon-7B model kernels and bindings" OFF)
+
 # Motus beta integration. Motus-specific kernels are additive and must keep
 # their symbols prefixed with ``motus_``. Keeping a build tag lets the public
 # package compile without Motus kernels when debugging unrelated model paths.
@@ -145,13 +212,47 @@ option(FLASHRT_ENABLE_LINGBOT
        "Build LingBot-VLA Thor (sm_110) model kernels and bindings" ON)
 option(FLASHRT_ENABLE_MOTUS
        "Build Motus-specific RTX SM120 kernels and bindings" ON)
-# qwen3_5_moe family (Nex-N2-mini / Qwen3.5-3.6-35B-A3B) RTX SM120 kernels.
-# OFF by default: these are NVFP4/sm_120a-only block-scaled kernels and must
-# not enter the default flash_rt_kernels build on SM89/87/110 or for models
-# that don't use them. Enable explicitly (-DFLASHRT_ENABLE_QWEN35MOE=ON) on a
-# Blackwell build to get the Nex-N2 / Qwen3.6-35B-A3B path.
+# qwen3_5_moe family (Nex-N2-mini / Qwen3.5-3.6-35B-A3B) kernels, split into
+# three tiers by the hardware each tier actually requires. All are OFF by
+# default so they never enter the flash_rt_kernels build for models that do
+# not use them.
+#
+#   _CORE    Architecture-neutral: layout/split, bf16 matvec, router top-k,
+#            activation fusion, GDN recurrence, weighted-sum reducer, and the
+#            bf16 GEMM. Uses only bf16 intrinsics plus cp.async and
+#            mma.m16n8k16.bf16, i.e. SM80 and newer.
+#   _W4A16   Weight-only 4-bit: converts packed operands with the
+#            __nv_cvt_fp4x2_to_halfraw2 intrinsic and accumulates in bf16, so
+#            it needs no block-scaled MMA. SM89 and newer emit the hardware
+#            conversion; older targets take the intrinsic's software path.
+#   _W4A4    Block-scaled 4-bit MMA through CUTLASS. Requires the
+#            CUTE_ARCH_F8F6F4_MMA_ENABLED path, which only sm_120a/sm_121a
+#            provide. On other targets CUTLASS still compiles these
+#            translation units but replaces the MMA with
+#            CUTE_INVALID_CONTROL_PATH, so the gate must be explicit: a
+#            successful build would otherwise produce kernels that fail at
+#            run time.
+#
+# FLASHRT_ENABLE_QWEN35MOE remains the single switch for a full Blackwell
+# build and turns on all three tiers, so existing configure lines are
+# unchanged.
 option(FLASHRT_ENABLE_QWEN35MOE
-       "Build qwen3_5_moe (Nex-N2 / Qwen3.6-35B-A3B) RTX SM120 kernels" OFF)
+       "Build all qwen3_5_moe (Nex-N2 / Qwen3.6-35B-A3B) kernel tiers" OFF)
+option(FLASHRT_ENABLE_QWEN35MOE_CORE
+       "Build architecture-neutral qwen3_5_moe kernels" OFF)
+option(FLASHRT_ENABLE_QWEN35MOE_W4A16
+       "Build weight-only 4-bit qwen3_5_moe kernels" OFF)
+option(FLASHRT_ENABLE_QWEN35MOE_W4A4
+       "Build block-scaled 4-bit MMA qwen3_5_moe kernels (sm_120a/sm_121a)" OFF)
+if(FLASHRT_ENABLE_QWEN35MOE)
+  set(FLASHRT_ENABLE_QWEN35MOE_CORE ON)
+  set(FLASHRT_ENABLE_QWEN35MOE_W4A16 ON)
+  set(FLASHRT_ENABLE_QWEN35MOE_W4A4 ON)
+endif()
+# The upper tiers reuse the core layout, reducer, and activation kernels.
+if(FLASHRT_ENABLE_QWEN35MOE_W4A16 OR FLASHRT_ENABLE_QWEN35MOE_W4A4)
+  set(FLASHRT_ENABLE_QWEN35MOE_CORE ON)
+endif()
 # Qwen3-VL adds a handful of kernels (rotate_half RoPE, ...) that the shared
 # binary does not yet need. Built into a SEPARATE flash_rt_qwen3_vl_kernels
 # module so flash_rt_kernels.so stays stable; OFF by default.
@@ -159,6 +260,14 @@ option(FLASHRT_BUILD_QWEN3_VL
        "Build Qwen3-VL kernels into a separate flash_rt_qwen3_vl_kernels module" OFF)
 option(FLASHRT_ENABLE_QWEN3_VL_DEV_KERNELS
        "Expose Qwen3-VL bench/probe pybind symbols for kernel development" OFF)
+# X-VLA RTX SM120/SM121 model kernels.  Additive and OFF by default so the
+# default build's source/symbol surface stays unchanged.
+option(FLASHRT_BUILD_XVLA
+       "Build X-VLA RTX SM120/SM121 kernels and bindings" OFF)
+if(FLASHRT_BUILD_XVLA AND NOT (GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121"))
+  message(FATAL_ERROR
+    "FLASHRT_BUILD_XVLA requires GPU_ARCH=120 or 121; current GPU_ARCH=${GPU_ARCH}.")
+endif()
 # MelBandRoformer audio source separation kernels (FP8 fused kernels for
 # BF16-in / FP8-out norm, QKV+RoPE, gated attention quant, residual+norm).
 # OFF by default; enable with -DFLASHRT_ENABLE_MELBAND_ROFORMER=ON.
@@ -170,6 +279,36 @@ option(FLASHRT_ENABLE_MELBAND_ROFORMER
 # Enable explicitly on a Blackwell (sm_120) build.
 option(FLASHRT_ENABLE_OMNIVOICE
        "Build OmniVoice TTS RTX SM120 fused kernels in flash_rt_omnivoice" OFF)
+# DM05 (LIBERO VLA) — builds flash_rt_dm05.so with the kernels FlashRT has no
+# equivalent for: SigLIP self-attention at head_dim 72, and the head_dim-256
+# grouped-query decode attention of the action expert. Opt-in, and separate
+# from the default flash_rt_kernels target. Enable on a Blackwell (sm_120)
+# build with -DFLASHRT_ENABLE_DM05=ON.
+option(FLASHRT_ENABLE_DM05
+       "Build DM05 RTX SM120 fused kernels in flash_rt_dm05" OFF)
+# GR00T N1.5 (Eagle2.5 + flow-matching DiT) on RTX SM89 — builds
+# flash_rt_groot_n15.so with the projections, norms and elementwise ops the
+# shared modules do not provide (torch-algorithm BF16 GEMMs, autocast-faithful
+# LayerNorm/AdaLayerNorm variants, embodiment-MLP activations, Euler update).
+# Opt-in, and separate from the default flash_rt_kernels target. Enable on an
+# Ada (sm_89) build with -DFLASHRT_ENABLE_GROOT_N15=ON.
+option(FLASHRT_ENABLE_GROOT_N15
+       "Build GR00T N1.5 RTX SM89 kernels in flash_rt_groot_n15" OFF)
+
+# LaWAM (latent world action model VLA) — builds flash_rt_lawam.so with the
+# kernels FlashRT has no equivalent for: camera patchification for the Qwen3-VL
+# and DINOv3 towers, the gated AdaLN rows of the LAM decoder, the VLM-to-latent
+# QFormer, and the positional-embedding consumers of the skinny NVFP4 flow DiT.
+# Opt-in, separate from flash_rt_kernels; enable on a Blackwell (sm_120) build
+# with -DFLASHRT_ENABLE_LAWAM=ON.
+option(FLASHRT_ENABLE_LAWAM
+       "Build LaWAM RTX SM120 fused kernels in flash_rt_lawam" OFF)
+
+# Shared delayed-codebook helper used by discrete-audio paths. Kept behind an
+# explicit option so deployment builds that do not serve audio can remove the
+# TU and its binding in lockstep.
+option(FLASHRT_ENABLE_AUDIO_CODEBOOK
+       "Build shared delayed-codebook helper kernels into flash_rt_kernels" ON)
 # MiniMax-Remover — builds flash_rt_minimax_remover.so with model-specific
 # FP8/NVFP4 transformer and VAE fused kernels. OFF by default; enable with
 # -DFLASHRT_ENABLE_MINIMAX_REMOVER=ON on Blackwell only.
@@ -194,6 +333,13 @@ option(FLASHRT_ENABLE_SM120_DEV_KERNELS
 # corresponding bindings in csrc/bindings.cpp drop in lockstep with the sources
 # (a gated source whose binding stayed compiled would fail to link). See
 # scripts/build_inventory.py for the measured surface.
+# The skinny NVFP4 GEMM family (Pi0.5 / GR00T NVFP4 tiers) statically
+# allocates >48 KB of shared memory, which only CUDA 13's nvcc accepts.
+# FLASHRT_ENABLE_NVFP4_SKINNY=OFF drops the group and its
+# FLASHRT_NVFP4_SKINNY_SM120-guarded bindings so CUDA 12.8/12.9 toolchains
+# can still build the SM120 modules; the NVFP4 tiers then report unavailable.
+option(FLASHRT_ENABLE_NVFP4_SKINNY
+       "Build the SM120 skinny NVFP4 GEMM family (needs CUDA 13 nvcc)" ON)
 option(FLASHRT_SLIM_BUILD
        "Drop model/arch-specific kernels not needed by the target path" OFF)
 if(FLASHRT_SLIM_BUILD)
@@ -233,7 +379,8 @@ if(MSVC)
 endif()
 
 # ── Paths ──
-set(CUTLASS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass)
+set(CUTLASS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass" CACHE PATH
+    "Path to the CUTLASS source tree")
 set(CUTLASS_INCLUDE ${CUTLASS_DIR}/include)
 
 # Fail fast if CUTLASS isn't vendored — the main FP8/FP4 GEMM kernels
@@ -459,6 +606,71 @@ if(ENABLE_SM100_CUTLASS)
   )
   target_link_libraries(fmha_fp16_strided PRIVATE CUDA::cudart)
   message(STATUS "libfmha_fp16_strided.so: building for sm_${GPU_ARCH} (Thor FMHA for SigLIP)")
+
+  if(FLASHRT_ENABLE_CHAMELEON)
+  # ── libfmha_fp16_causal.so — CUTLASS SM100 FP16 causal FMHA for Chameleon ──
+  # Same as fmha_fp16_strided but with CausalMask<true>/<false> and
+  # CausalIndividualTileScheduler. Used by Chameleon-7B LLM self-attention
+  # (is_causal=True). Loaded at runtime via ctypes in
+  # hardware/thor/attn_backend_chameleon.py.
+  add_library(fmha_fp16_causal SHARED csrc/attention/fmha_fp16_causal.cu)
+  set_target_properties(fmha_fp16_causal PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+    CUDA_ARCHITECTURES "${GPU_ARCH}a"
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    PREFIX "lib"
+    OUTPUT_NAME "fmha_fp16_causal"
+  )
+  target_include_directories(fmha_fp16_causal PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention
+    ${CUTLASS_DIR}/examples/77_blackwell_fmha
+    ${CUTLASS_INCLUDE}
+    ${CUTLASS_DIR}/tools/util/include
+  )
+  target_compile_options(fmha_fp16_causal PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr --expt-extended-lambda -O3
+      ${GPU_GENCODE}
+    >
+  )
+  target_link_libraries(fmha_fp16_causal PRIVATE CUDA::cudart)
+  message(STATUS "libfmha_fp16_causal.so: building for sm_${GPU_ARCH} (Thor causal FMHA for Chameleon)")
+
+  # ── libfmha_fp8_causal.so — CUTLASS SM100 FP8 causal FMHA ──
+  # FP8 (E4M3) input variant of fmha_fp16_causal for Chameleon-7B. Inputs
+  # Q/K/V are FP8, outputs O FP16, accumulators FP32. CUTLASS Sm100 FMHA
+  # mainloop has FP8-aware kPRescale logic that triggers when
+  # ``Element == cutlass::float_e4m3_t``. Loaded via dlopen at runtime
+  # alongside libfmha_fp16_causal.so as a drop-in alternative.
+  add_library(fmha_fp8_causal SHARED csrc/attention/fmha_fp8_causal.cu)
+  set_target_properties(fmha_fp8_causal PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+    CUDA_ARCHITECTURES "${GPU_ARCH}a"
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    PREFIX "lib"
+    OUTPUT_NAME "fmha_fp8_causal"
+  )
+  target_include_directories(fmha_fp8_causal PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention
+    ${CUTLASS_DIR}/examples/77_blackwell_fmha
+    ${CUTLASS_INCLUDE}
+    ${CUTLASS_DIR}/tools/util/include
+  )
+  target_compile_options(fmha_fp8_causal PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr --expt-extended-lambda -O3
+      ${GPU_GENCODE}
+    >
+  )
+  target_link_libraries(fmha_fp8_causal PRIVATE CUDA::cudart)
+  message(STATUS "libfmha_fp8_causal.so: building for sm_${GPU_ARCH} (Thor FP8 causal FMHA for Chameleon)")
+  endif()  # FLASHRT_ENABLE_CHAMELEON
 endif()
 
 # ── CUTLASS SM120a block-128 FP8 GEMM (Path B for Qwen3.6) ──
@@ -467,7 +679,8 @@ endif()
 # 'a' arch-accelerated suffix that enables F8F6F4 MMA + TMA SM120).
 if(GPU_ARCH STREQUAL "120")
   add_library(cutlass_sm120_block_obj OBJECT
-    csrc/gemm/cutlass_sm120_block128_fp8_gemm.cu)
+    csrc/gemm/cutlass_sm120_block128_fp8_gemm.cu
+    csrc/gemm/cutlass_sm120_block128_fp8_gemm_bias_sm120.cu)
   set_target_properties(cutlass_sm120_block_obj PROPERTIES
     CUDA_STANDARD 17
     POSITION_INDEPENDENT_CODE ON
@@ -493,6 +706,7 @@ if(GPU_ARCH STREQUAL "120")
   add_library(sm120_fp8_smallm_obj OBJECT
     csrc/gemm/fp8_smallM_handtuned_sm120.cu
     csrc/gemm/fp8_smallM_handtuned_splitk_sm120.cu
+    csrc/gemm/fp8_smallM_splitk_block128_sm120.cu
     csrc/gemm/fp8_smallM_handtuned_ldmatrix_sm120.cu)
   set_target_properties(sm120_fp8_smallm_obj PROPERTIES
     CUDA_STANDARD 17
@@ -508,6 +722,36 @@ if(GPU_ARCH STREQUAL "120")
       ${GPU_GENCODE}
     >
   )
+endif()
+
+# ── Skinny FP8 decoder GEMM family (sm_120a mma.kind::f8f6f4 + PDL) ──
+# Small-row action-decoder GEMMs with K split across CTAs and fused consumers.
+option(FLASHRT_ENABLE_PI05_SKINNY "Build experimental Pi0.5 SM120 decoder kernels" OFF)
+option(FLASHRT_ENABLE_PI05_SDE "Build Pi0.5 stochastic denoising kernels" OFF)
+option(FLASHRT_ENABLE_PI05_NVFP4 "Build Pi0.5 NVFP4 prefix kernels" OFF)
+if((FLASHRT_ENABLE_PI05_SKINNY OR FLASHRT_ENABLE_PI05_NVFP4) AND NOT GPU_ARCH STREQUAL "120")
+  message(FATAL_ERROR "Pi0.5 skinny/NVFP4 kernels require GPU_ARCH=120")
+endif()
+if(FLASHRT_ENABLE_PI05_SKINNY)
+  message(STATUS "Pi0.5 skinny decoder kernels: ENABLED (SM120, runtime opt-in)")
+  add_library(pi05_decoder_skinny_sm120_obj OBJECT
+    csrc/kernels/pi05/pi05_decoder_skinny_fp8_sm120.cu)
+  set_target_properties(pi05_decoder_skinny_sm120_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(pi05_decoder_skinny_sm120_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels
+  )
+  target_compile_options(pi05_decoder_skinny_sm120_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --prec-div=false --prec-sqrt=false
+      ${GPU_GENCODE}
+    >
+  )
+else()
+  message(STATUS "Pi0.5 skinny decoder kernels: DISABLED")
 endif()
 
 # ── CUTLASS SM120a NVFP4 W4A16 GEMM (Qwen3.6 NVFP4 ckpt) ──
@@ -544,7 +788,9 @@ if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
     csrc/gemm/fp4/cutlass_nvfp4_gemm_bias_gelu_bf16out_sm120.cu
     csrc/gemm/fp4/cutlass_nvfp4_gemm_bias_gelu_fp4out_sm120.cu
     csrc/gemm/fp4/cutlass_nvfp4_gemm_dn_streamk_bias_sm120.cu
-    csrc/gemm/fp4/cutlass_nvfp4_dual_gemm_silu_fp4out_sm120.cu)
+    csrc/gemm/fp4/cutlass_nvfp4_dual_gemm_silu_fp4out_sm120.cu
+    csrc/gemm/fp4/cutlass_nvfp4_gemm_bias_res_sm120.cu
+    csrc/gemm/fp4/cutlass_nvfp4_gemm_glu_fp4out_sm120.cu)
   set_target_properties(sm120_nvfp4_ffn_obj PROPERTIES
     CUDA_STANDARD 17
     POSITION_INDEPENDENT_CODE ON
@@ -558,6 +804,30 @@ if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
   target_compile_options(sm120_nvfp4_ffn_obj PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:
       --expt-relaxed-constexpr -O3 --use_fast_math
+      ${GPU_GENCODE}
+    >
+  )
+  # Skinny NVFP4 (W4A4) GEMM family + fused block consumers (mma.kind::mxf4nvf4,
+  # small-row weight-streaming shapes: action decoders and DiT heads).
+  add_library(nvfp4_skinny_sm120_obj OBJECT
+    csrc/gemm/fp4/nvfp4_skinny_gemm_sm120.cu
+    csrc/gemm/fp4/nvfp4_skinny_consumers_sm120.cu
+    csrc/gemm/fp4/nvfp4_skinny_attention_sm120.cu
+    csrc/kernels/nvfp4_prefill_sm120.cu
+    csrc/kernels/fp8_prefill_fp16.cu
+    csrc/kernels/fused_qkv_attention.cu)
+  set_target_properties(nvfp4_skinny_sm120_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(nvfp4_skinny_sm120_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/gemm/fp4
+  )
+  target_compile_options(nvfp4_skinny_sm120_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --prec-div=false --prec-sqrt=false
       ${GPU_GENCODE}
     >
   )
@@ -604,6 +874,7 @@ if(GPU_ARCH STREQUAL "110")
     POSITION_INDEPENDENT_CODE ON
   )
   target_include_directories(cutlass_nvfp4_w4a16_sm100_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/gemm
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/gemm/fp4
     ${CUTLASS_INCLUDE}
@@ -618,15 +889,46 @@ if(GPU_ARCH STREQUAL "110")
   message(STATUS "SM100 CUTLASS NVFP4 W4A16 GEMM (Thor): ENABLED")
 endif()
 
+# ── Grouped NVFP4 MoE GEMM (qwen3_5_moe weight-only tier, Thor SM110) ──
+# One launch per layer over every routed expert, with the per-group shapes read
+# from device memory. Only the qwen3_5_moe MoE prefill calls it, so it is its
+# own object gated on that model's tier rather than a second source in the
+# W4A16 object above: a Thor build that does not ask for this model must not
+# pay its CUTLASS grouped-kernel compile time or carry its symbols. The
+# matching bindings are guarded on FLASHRT_HAVE_QWEN35MOE_GROUPED_SM100.
+if(GPU_ARCH STREQUAL "110" AND FLASHRT_ENABLE_QWEN35MOE_W4A16)
+  add_library(qwen35moe_nvfp4_grouped_sm100_obj OBJECT
+    csrc/gemm/fp4/cutlass_nvfp4_moe_grouped_sm100.cu)
+  set_target_properties(qwen35moe_nvfp4_grouped_sm100_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(qwen35moe_nvfp4_grouped_sm100_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/gemm
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/gemm/fp4
+    ${CUTLASS_INCLUDE}
+    ${CUTLASS_DIR}/tools/util/include
+  )
+  target_compile_options(qwen35moe_nvfp4_grouped_sm100_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3 --use_fast_math
+      ${GPU_GENCODE}
+    >
+  )
+  set(ENABLE_QWEN35MOE_GROUPED_SM100 ON)
+  message(STATUS "qwen3_5_moe grouped NVFP4 MoE GEMM (Thor): ENABLED")
+endif()
+
 # ── Dedicated M=1 decode GEMV (FP8 + BF16) ──
 # Origin sm_120a, but neither kernel uses an SM120-specific instruction, so both
-# compile for Ada (sm89) too — built for the FP8-capable consumer RTX arches
-# (sm89 / sm120). Independent of FLASHRT_ENABLE_MOTUS: the bindings are gated by
+# compile for Thor (sm110) and Ada (sm89) too. Independent of
+# FLASHRT_ENABLE_MOTUS: the bindings are gated by
 # ENABLE_DECODE_GEMV_M1 (set alongside this object below), so the object must
 # link whenever it is built — otherwise the binding would reference an unlinked
 # symbol when MOTUS is OFF. (FP8 still needs the SM120 prefill GEMM in MOTUS, so
 # the FP8 path is SM120-only; the BF16 path runs wherever this object is built.)
-if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121" OR
+if(GPU_ARCH STREQUAL "110" OR GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121" OR
    GPU_ARCH STREQUAL "89")
   add_library(decode_gemv_m1_obj OBJECT
     csrc/gemm/fp8_gemv_m1_sm120.cu
@@ -650,7 +952,13 @@ endif()
 # ── Qwen3 SM120 fp8 prefill attention ──
 # Shared low-level sage2 fp8 code is compiled from a neutral Qwen3 object so
 # Qwen3 does not depend on FLASHRT_ENABLE_MOTUS. Runtime remains env-gated.
-if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
+# Its fmha entry statically allocates >48 KB of shared memory, which CUDA 13
+# accepts and older toolkits do not; the option lets a build that targets a
+# different model (Spark-X2.5, Qwen3.6) drop the group along with its bindings.
+option(FLASHRT_ENABLE_QWEN3_FP8_PREFILL
+       "Build Qwen3 SM120 FP8 prefill attention (sage2 + fmha)" ON)
+if((GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
+   AND FLASHRT_ENABLE_QWEN3_FP8_PREFILL)
   add_library(qwen3_prefill_sm120_obj OBJECT
     csrc/attention/sage2/sage2_attn_f8_raw.cu
     csrc/attention/fmha_fp8_causal_gqa_sm120.cu)
@@ -778,8 +1086,10 @@ if(ENABLE_NVFP4)
 endif()
 
 # ── Flash-Attention 2 vendored kernels (fp16 + bf16 fwd SM80) ──
-# Built as an object library and linked into a SEPARATE pybind module
-# flash_rt_fa2.so — same isolation pattern as flash_rt_fp4.so. The
+# By default the object library is linked directly into the existing
+# flash_rt_fa2.so Python module. Native C++ builds explicitly opt into a
+# Python-free raw library; an enabled Python adapter then becomes a thin
+# consumer of that library. The
 # main flash_rt_kernels.so stays small (~3.6 MB) and its rebuild no
 # longer waits on FA2's heavy CUTLASS 3.x template codegen (~8 min).
 #
@@ -788,7 +1098,8 @@ endif()
 # fa2_wrapper.cu provides the raw-pointer C entries
 # (fvk_attention_fa2_fwd_{fp16,bf16}); fa2_bindings.cpp pybind11-wraps
 # them into the flash_rt_fa2 module.
-if(ENABLE_FA2)
+if(ENABLE_FA2 AND
+   (FLASHRT_BUILD_FA2_PYTHON_ADAPTER OR FLASHRT_ENABLE_NATIVE_CPP))
   # Dynamic source list: {hdim} x {dtype} x {split, no-split} .cu files,
   # driven by FA2_HDIMS / FA2_DTYPES cache vars. Default is the full
   # 12-file matrix; users can restrict either axis to slim builds.
@@ -823,13 +1134,33 @@ if(ENABLE_FA2)
   endforeach()
   list(REMOVE_DUPLICATES FA2_BUILT_HDIMS)
   list(REMOVE_DUPLICATES FA2_BUILT_DTYPES)
+  # Short-query FA2 tile (bf16, head_dim <= 128) for models with a short
+  # seqlen_q. Additive: a separate TU with its own traits, so the upstream
+  # dispatch is untouched.
+  # head_dim 64 tile set (see fa2_tile_inst/flash_fwd_tile64_bf16_sm80.cu).
+  set(FA2_HAS_TILE64_BF16 OFF)
+  if(FLASHRT_BUILD_XVLA AND "bf16" IN_LIST FA2_DTYPES AND "64" IN_LIST FA2_HDIMS)
+    set(FA2_HAS_TILE64_BF16 ON)
+    list(APPEND FA2_SRCS
+      csrc/attention/fa2_tile_inst/flash_fwd_tile64_bf16_sm80.cu
+    )
+  endif()
+  set(FA2_HAS_SMALLQ_BF16 OFF)
+  if("bf16" IN_LIST FA2_DTYPES AND
+     ("96" IN_LIST FA2_HDIMS OR "128" IN_LIST FA2_HDIMS))
+    set(FA2_HAS_SMALLQ_BF16 ON)
+    list(APPEND FA2_SRCS
+      csrc/attention/fa2_tile_inst/flash_fwd_smallq_bf16_sm80.cu
+    )
+  endif()
   # Always include the wrapper — it ifdef-guards its entries based on
   # which hdim/dtype instantiations were built, so it links cleanly
   # against any subset of the matrix.
   list(APPEND FA2_SRCS csrc/attention/fa2_wrapper.cu)
 
   # Causal FA2 forward. hdim=128 serves Qwen3-8B prefill; hdim=256
-  # serves Qwen3.6 full-attention prefill/verify chunks.
+  # serves Qwen3.6 full-attention prefill/verify chunks; hdim=64 serves
+  # SmolVLA expert self-attention (even layers, seqlen_k > seqlen_q).
   if("128" IN_LIST FA2_HDIMS AND "bf16" IN_LIST FA2_DTYPES)
     list(APPEND FA2_SRCS
       csrc/attention/fa2_causal_inst/flash_fwd_hdim128_bf16_sm80_causal.cu
@@ -842,15 +1173,39 @@ if(ENABLE_FA2)
       csrc/attention/fa2_causal_inst/flash_fwd_split_hdim256_bf16_sm80_causal.cu
     )
   endif()
-  if("bf16" IN_LIST FA2_DTYPES AND ("128" IN_LIST FA2_HDIMS OR "256" IN_LIST FA2_HDIMS))
-    list(APPEND FA2_SRCS csrc/attention/fa2_wrapper_causal.cu)
+  # fp16 hdim=128 serves Chameleon-7B causal prefill/decode on Orin SM87 and
+  # the LaWAM Qwen3-VL prefix (FP16 operands end to end) on SM120.
+  set(FA2_FP16_CAUSAL OFF)
+  if((FLASHRT_ENABLE_CHAMELEON OR FLASHRT_ENABLE_LAWAM) AND "128" IN_LIST FA2_HDIMS AND "fp16" IN_LIST FA2_DTYPES)
+    set(FA2_FP16_CAUSAL ON)
+    list(APPEND FA2_SRCS
+      csrc/attention/fa2_causal_inst/flash_fwd_hdim128_fp16_sm80_causal.cu
+      csrc/attention/fa2_causal_inst/flash_fwd_split_hdim128_fp16_sm80_causal.cu
+    )
   endif()
+  # hdim64 causal is no-split only (mirrors the non-causal hdim64 rule).
+  if("64" IN_LIST FA2_HDIMS AND "bf16" IN_LIST FA2_DTYPES)
+    list(APPEND FA2_SRCS
+      csrc/attention/fa2_causal_inst/flash_fwd_hdim64_bf16_sm80_causal.cu
+    )
+  endif()
+  # The adapter references causal entries in every matrix. This wrapper also
+  # supplies their not-built stubs for FP16-only and head-dim-64 slim builds.
+  list(APPEND FA2_SRCS csrc/attention/fa2_wrapper_causal.cu)
 
   add_library(fa2_vendor_obj OBJECT ${FA2_SRCS})
   set_target_properties(fa2_vendor_obj PROPERTIES
     CUDA_STANDARD 17
     POSITION_INDEPENDENT_CODE ON
   )
+  if(FLASHRT_ENABLE_NATIVE_CPP)
+    target_compile_definitions(fa2_vendor_obj PRIVATE
+      FLASHRT_FA2_NATIVE_BUILD=1)
+    set_target_properties(fa2_vendor_obj PROPERTIES
+      CXX_VISIBILITY_PRESET hidden
+      CUDA_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN YES)
+  endif()
   target_include_directories(fa2_vendor_obj PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/flash_attn_2_src
@@ -913,6 +1268,15 @@ if(ENABLE_FA2)
         >
       )
       message(STATUS "FA2 vendor arch: sm_${GPU_ARCH} AOT only (FA2_ARCH_NATIVE_ONLY=ON)")
+    elseif(GPU_ARCH STREQUAL "110")
+      # Native SASS via the same gencode the rest of this build uses, not
+      # compute_80 PTX. The 5090 learned that lesson: routing it through
+      # compute_80 PTX produced SASS that drifted from the native build by
+      # about an fp16 ULP a layer.
+      target_compile_options(fa2_vendor_obj PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${GPU_GENCODE}>
+      )
+      message(STATUS "FA2 vendor arch: sm_110a AOT only (FA2_ARCH_NATIVE_ONLY=ON)")
     elseif(GPU_ARCH STREQUAL "120")
       target_compile_options(fa2_vendor_obj PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:
@@ -934,16 +1298,26 @@ if(ENABLE_FA2)
     # build). See commit history for the reason each gencode matters —
     # routing 5090 through compute_80 PTX produced a subtle sm_120 SASS
     # drift that accumulated to cos 0.98 under Pi0 FP8.
-    target_compile_options(fa2_vendor_obj PRIVATE
-      $<$<COMPILE_LANGUAGE:CUDA>:
-        "SHELL:-gencode arch=compute_80,code=sm_80"
-        "SHELL:-gencode arch=compute_120,code=sm_120"
-        "SHELL:-gencode arch=compute_120,code=compute_120"
-        "SHELL:-gencode arch=compute_121,code=sm_121"
-        "SHELL:-gencode arch=compute_121,code=compute_121"
-      >
-    )
-    message(STATUS "FA2 vendor arch: sm_80 + sm_120/sm_121 AOT + Blackwell PTX fallback (default)")
+    # sm_110 is not in the consumer family this multi-arch list distributes
+    # for, and compute_80 SASS does not run on it, so it takes its own
+    # gencode here as well rather than silently getting no cubin.
+    if(GPU_ARCH STREQUAL "110")
+      target_compile_options(fa2_vendor_obj PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${GPU_GENCODE}>
+      )
+      message(STATUS "FA2 vendor arch: sm_110a AOT (Thor)")
+    else()
+      target_compile_options(fa2_vendor_obj PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:
+          "SHELL:-gencode arch=compute_80,code=sm_80"
+          "SHELL:-gencode arch=compute_120,code=sm_120"
+          "SHELL:-gencode arch=compute_120,code=compute_120"
+          "SHELL:-gencode arch=compute_121,code=sm_121"
+          "SHELL:-gencode arch=compute_121,code=compute_121"
+        >
+      )
+      message(STATUS "FA2 vendor arch: sm_80 + sm_120/sm_121 AOT + Blackwell PTX fallback (default)")
+    endif()
   endif()
 
   # Macros the wrapper reads to #ifdef-guard optional hdim/dtype
@@ -951,6 +1325,12 @@ if(ENABLE_FA2)
   # head_dim <= 128 branch stubs out at compile time so no
   # run_mha_fwd_<..., 128, ...> symbol is referenced from wrapper.cu
   # (which would otherwise break linking).
+  if(FA2_HAS_TILE64_BF16)
+    target_compile_definitions(fa2_vendor_obj PRIVATE FA2_HAS_TILE64_BF16=1)
+  endif()
+  if(FA2_HAS_SMALLQ_BF16)
+    target_compile_definitions(fa2_vendor_obj PRIVATE FA2_HAS_SMALLQ_BF16=1)
+  endif()
   foreach(_hd IN LISTS FA2_BUILT_HDIMS)
     target_compile_definitions(fa2_vendor_obj PRIVATE FA2_HAS_HDIM_${_hd}=1)
   endforeach()
@@ -958,6 +1338,19 @@ if(ENABLE_FA2)
     string(TOUPPER ${_dt} _DT_UP)
     target_compile_definitions(fa2_vendor_obj PRIVATE FA2_HAS_${_DT_UP}=1)
   endforeach()
+  if(FLASHRT_ENABLE_CHAMELEON)
+    target_compile_definitions(fa2_vendor_obj PRIVATE
+      FLASHRT_ENABLE_CHAMELEON=1)
+  endif()
+  if(FA2_FP16_CAUSAL)
+    target_compile_definitions(fa2_vendor_obj PRIVATE FLASHRT_FA2_FP16_CAUSAL=1)
+  endif()
+  # Compile LaWAM's optional short tiles. Only the dedicated LaWAM entries
+  # set lawam_short_tiles; existing entries keep the upstream dispatch.
+  if(FLASHRT_ENABLE_LAWAM)
+    target_compile_definitions(fa2_vendor_obj PRIVATE
+      FLASHRT_FA2_SM12X_SHORT_TILES=1)
+  endif()
 
   string(REPLACE ";" "," _FA2_H "${FA2_BUILT_HDIMS}")
   string(REPLACE ";" "," _FA2_D "${FA2_BUILT_DTYPES}")
@@ -965,20 +1358,78 @@ if(ENABLE_FA2)
   math(EXPR _FA2_NKERN "${_FA2_NSRC} - 1")
   message(STATUS "FA2 vendor instantiations: hdim={${_FA2_H}} x dtype={${_FA2_D}} x {split,no-split} = ${_FA2_NKERN} kernel .cu files")
 
-  # Independent pybind module. Caller side:
-  #     from flash_rt import flash_rt_fa2 as fa2
-  #     fa2.fwd_fp16(...)  /  fa2.fwd_bf16(...)
-  pybind11_add_module(flash_rt_fa2 csrc/fa2_bindings.cpp)
-  set_target_properties(flash_rt_fa2 PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
-  target_sources(flash_rt_fa2 PRIVATE $<TARGET_OBJECTS:fa2_vendor_obj>)
-  target_include_directories(flash_rt_fa2 PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
-  )
-  target_link_libraries(flash_rt_fa2 PRIVATE CUDA::cudart)
-  install(TARGETS flash_rt_fa2 DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
-  message(STATUS "FA2 pybind module: flash_rt_fa2 (separate .so)")
+  if(FLASHRT_ENABLE_NATIVE_CPP)
+    # Opt-in Python-free linkage boundary for native C++ runtimes.
+    add_library(flashrt_fa2_raw SHARED)
+    target_sources(flashrt_fa2_raw PRIVATE
+      $<TARGET_OBJECTS:fa2_vendor_obj>)
+    target_link_libraries(flashrt_fa2_raw PRIVATE CUDA::cudart)
+    if(MSVC)
+      target_compile_definitions(flashrt_fa2_raw PRIVATE
+        FLASHRT_FA2_NATIVE_BUILD=1)
+    else()
+      target_link_options(flashrt_fa2_raw PRIVATE
+        "LINKER:--no-undefined")
+      if(UNIX AND NOT APPLE)
+        target_link_options(flashrt_fa2_raw PRIVATE
+          "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/fa2_native_exports.map")
+      endif()
+    endif()
+    set_target_properties(flashrt_fa2_raw PROPERTIES
+      CXX_VISIBILITY_PRESET hidden
+      CUDA_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN YES
+      LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+      BUILD_RPATH "$ORIGIN"
+      INSTALL_RPATH "$ORIGIN"
+      BUILD_WITH_INSTALL_RPATH ON)
+    install(TARGETS flashrt_fa2_raw
+      DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+    message(STATUS "FA2 native C library: flashrt_fa2_raw (opt-in)")
+  endif()
+
+  if(FLASHRT_BUILD_FA2_PYTHON_ADAPTER)
+    # Independent pybind module. Caller side:
+    #     from flash_rt import flash_rt_fa2 as fa2
+    #     fa2.fwd_fp16(...)  /  fa2.fwd_bf16(...)
+    pybind11_add_module(flash_rt_fa2 csrc/fa2_bindings.cpp)
+    set_target_properties(flash_rt_fa2 PROPERTIES
+      LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+    target_include_directories(flash_rt_fa2 PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+    )
+    if(FLASHRT_ENABLE_CHAMELEON)
+      target_compile_definitions(flash_rt_fa2 PRIVATE
+        FLASHRT_ENABLE_CHAMELEON=1)
+    endif()
+    if(FA2_FP16_CAUSAL)
+      target_compile_definitions(flash_rt_fa2 PRIVATE FLASHRT_FA2_FP16_CAUSAL=1)
+    endif()
+    if(FLASHRT_ENABLE_LAWAM)
+      target_compile_definitions(flash_rt_fa2 PRIVATE
+        FLASHRT_FA2_SM12X_SHORT_TILES=1)
+    endif()
+    if(FLASHRT_ENABLE_NATIVE_CPP)
+      target_compile_definitions(flash_rt_fa2 PRIVATE
+        FLASHRT_FA2_NATIVE_SHARED=1)
+      target_link_libraries(flash_rt_fa2 PRIVATE
+        flashrt_fa2_raw CUDA::cudart)
+      set_target_properties(flash_rt_fa2 PROPERTIES
+        BUILD_RPATH "$ORIGIN"
+        INSTALL_RPATH "$ORIGIN"
+        BUILD_WITH_INSTALL_RPATH ON)
+    else()
+      # This is the compatibility path and must remain the default.
+      target_sources(flash_rt_fa2 PRIVATE
+        $<TARGET_OBJECTS:fa2_vendor_obj>)
+      target_link_libraries(flash_rt_fa2 PRIVATE CUDA::cudart)
+    endif()
+    install(TARGETS flash_rt_fa2
+      DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+    message(STATUS "FA2 pybind module: flash_rt_fa2 (separate .so)")
+  endif()
 endif()
 
 # ── Qwen3-VL kernels (separate module, additive) ──
@@ -1016,6 +1467,123 @@ if(FLASHRT_ENABLE_OMNIVOICE)
   message(STATUS "OmniVoice TTS SM120 kernels: ENABLED")
 else()
   message(STATUS "OmniVoice TTS SM120 kernels: DISABLED")
+endif()
+
+# ── DM05 fused kernels (standalone module, independent of flash_rt_kernels) ──
+if(FLASHRT_ENABLE_DM05)
+  if(NOT GPU_ARCH STREQUAL "120")
+    message(FATAL_ERROR
+      "FLASHRT_ENABLE_DM05 requires GPU_ARCH=120 (Blackwell / sm_120); "
+      "got '${GPU_ARCH}'.")
+  endif()
+  pybind11_add_module(flash_rt_dm05
+    csrc/dm05_extra_bindings.cpp
+    csrc/kernels/dm05/dm05_ae_decode_attn.cu
+    csrc/kernels/dm05/dm05_prefix_attn.cu
+    csrc/kernels/dm05/dm05_w8a16.cu
+    csrc/kernels/dm05/dm05_vit_attn_hd72.cu)
+  set_target_properties(flash_rt_dm05 PROPERTIES
+    CUDA_STANDARD 17
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+  target_include_directories(flash_rt_dm05 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels)
+  # --use_fast_math is deliberately absent. These kernels reproduce a specific
+  # set of roundings, and the places where the reference rounds through a
+  # fast-math instruction spell it out themselves (dm05_common.cuh); leaving
+  # the flag off keeps every other expression IEEE.
+  target_compile_options(flash_rt_dm05 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      -U__CUDA_NO_BFLOAT16_OPERATORS__
+      -U__CUDA_NO_BFLOAT162_OPERATORS__
+      ${GPU_GENCODE}
+    >)
+  target_link_libraries(flash_rt_dm05 PRIVATE CUDA::cudart)
+  install(TARGETS flash_rt_dm05 LIBRARY DESTINATION flash_rt)
+  message(STATUS "DM05 SM120 kernels: ENABLED")
+else()
+  message(STATUS "DM05 SM120 kernels: DISABLED")
+endif()
+
+# ── GR00T N1.5 kernels (standalone module, independent of flash_rt_kernels) ──
+if(FLASHRT_ENABLE_GROOT_N15)
+  if(NOT GPU_ARCH STREQUAL "89")
+    message(FATAL_ERROR
+      "FLASHRT_ENABLE_GROOT_N15 requires GPU_ARCH=89 (Ada / sm_89); "
+      "got '${GPU_ARCH}'.")
+  endif()
+  pybind11_add_module(flash_rt_groot_n15
+    csrc/groot_n15_bindings.cpp
+    csrc/kernels/groot_n15/groot_n15_gemm.cu
+    csrc/kernels/groot_n15/groot_n15_ops.cu)
+  set_target_properties(flash_rt_groot_n15 PROPERTIES
+    CUDA_STANDARD 17
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+  target_include_directories(flash_rt_groot_n15 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels)
+  # No --use_fast_math: the ops reproduce the reference's roundings and spell
+  # each one out with an _rn intrinsic.
+  target_compile_options(flash_rt_groot_n15 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      -U__CUDA_NO_BFLOAT16_OPERATORS__
+      -U__CUDA_NO_BFLOAT162_OPERATORS__
+      ${GPU_GENCODE}
+    >)
+  target_link_libraries(flash_rt_groot_n15 PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
+  install(TARGETS flash_rt_groot_n15 LIBRARY DESTINATION flash_rt)
+  message(STATUS "GR00T N1.5 SM89 kernels: ENABLED")
+else()
+  message(STATUS "GR00T N1.5 SM89 kernels: DISABLED")
+endif()
+
+# ── LaWAM fused kernels (standalone module, independent of flash_rt_kernels) ──
+if(FLASHRT_ENABLE_LAWAM)
+  if(NOT GPU_ARCH STREQUAL "120")
+    message(FATAL_ERROR
+      "FLASHRT_ENABLE_LAWAM requires GPU_ARCH=120 (Blackwell / sm_120); "
+      "got '${GPU_ARCH}'.")
+  endif()
+  if(NOT FA2_FP16_CAUSAL)
+    message(FATAL_ERROR
+      "FLASHRT_ENABLE_LAWAM requires the FA2 FP16 causal head-dim-128 entry "
+      "(the Qwen3-VL LLM prefix). Build with ENABLE_FA2, 128 in FA2_HDIMS and "
+      "fp16 in FA2_DTYPES.")
+  endif()
+  pybind11_add_module(flash_rt_lawam
+    csrc/lawam_bindings.cpp
+    csrc/kernels/lawam/lawam_kernels.cu
+    csrc/kernels/lawam/lawam_dit_sm120.cu
+    csrc/kernels/lawam/lawam_gemm_f16acc.cu
+    csrc/kernels/lawam/lawam_w8a16_skinny_sm120.cu
+    csrc/kernels/lawam/lawam_w4a16_skinny_sm120.cu
+    csrc/kernels/lawam/lawam_gemm_f16acc_act.cu
+    csrc/kernels/lawam/lawam_gemm_persistent_sm120.cu
+    csrc/kernels/lawam/lawam_dit_cross_attention_sm120.cu
+    csrc/kernels/lawam/lawam_dit_persistent_sm120.cu)
+  set_target_properties(flash_rt_lawam PROPERTIES
+    CUDA_STANDARD 17
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+  target_include_directories(flash_rt_lawam PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels
+    ${CUTLASS_INCLUDE}
+    ${CUTLASS_DIR}/examples)
+  target_compile_options(flash_rt_lawam PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      ${GPU_GENCODE}
+    >)
+  target_link_libraries(flash_rt_lawam PRIVATE CUDA::cudart CUDA::cublasLt)
+  install(TARGETS flash_rt_lawam LIBRARY DESTINATION flash_rt)
+  message(STATUS "LaWAM SM120 kernels: ENABLED")
+else()
+  message(STATUS "LaWAM SM120 kernels: DISABLED")
 endif()
 
 # ── MiniMax-Remover fused kernels (standalone module, independent
@@ -1063,18 +1631,103 @@ else()
   message(STATUS "MiniMax-Remover FP8/NVFP4 kernels: DISABLED")
 endif()
 
+# ── Spark-X2.5-4B (SM120) ────────────────────────────────────────────────
+#
+# The decode path for Spark-X2.5-4B: a two-pass attention over an E4M3 KV
+# cache, the KV writer (partial RoPE + E4M3 quantisation in one pass), the
+# boundary norm/quantiser, the per-head output gate, gproj, the device-side
+# position advance and the greedy argmax.
+#
+# A separate module rather than sources in flash_rt_kernels: this pipeline is
+# trained, validated and shipped as a unit (see docs/spark_x25_usage.md), so a
+# change here must not re-trigger the shared kernel build. Same reason the
+# MiniMax-Remover and Qwen3-VL modules are separate.
+#
+# sm_120 only: the KV cache is quantised to E4M3 with __nv_cvt_float_to_fp8 and
+# the softmax/score kernels assume the RTX shared-memory budget the tile sizes
+# were chosen against. The frontend refuses to resolve on any other arch.
+option(FLASHRT_ENABLE_SPARK_X25 "Build Spark-X2.5 SM120 model kernels" OFF)
+if(FLASHRT_ENABLE_SPARK_X25 AND NOT GPU_ARCH STREQUAL "120")
+  message(FATAL_ERROR "FLASHRT_ENABLE_SPARK_X25 requires GPU_ARCH=120")
+endif()
+if(FLASHRT_ENABLE_SPARK_X25)
+  pybind11_add_module(flash_rt_sparkx25
+    csrc/spark_x25_bindings.cpp
+    csrc/kernels/spark_x25/spark_x25_kernels.cu)
+  set_target_properties(flash_rt_sparkx25 PROPERTIES
+    CUDA_STANDARD 17
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+  target_include_directories(flash_rt_sparkx25 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels)
+  target_compile_options(flash_rt_sparkx25 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      -U__CUDA_NO_HALF_OPERATORS__
+      -U__CUDA_NO_HALF2_OPERATORS__
+      -U__CUDA_NO_HALF_CONVERSIONS__
+      ${GPU_GENCODE}
+    >)
+  target_link_libraries(flash_rt_sparkx25 PRIVATE CUDA::cudart)
+  install(TARGETS flash_rt_sparkx25 LIBRARY DESTINATION flash_rt)
+  message(STATUS "Spark-X2.5-4B kernels: ENABLED (separate module flash_rt_sparkx25)")
+else()
+  message(STATUS "Spark-X2.5-4B kernels: DISABLED (set FLASHRT_ENABLE_SPARK_X25=ON on sm_120)")
+endif()
+
+# ── Flint (RecursiveSI/flint) official NVFP4 W4A16 kernels ──
+# Separate module so iterating on the model kernels never rebuilds the shared
+# library. sm_120 only: the decode kernels use the e2m1/e4m3 hardware converts
+# and BF16 mma.sync, and their tiles are sized for the RTX shared-memory budget.
+# Compiled without fast-math on purpose: the softmax/sigmoid/SiLU rounding
+# contract uses IEEE division and precise expf (see docs/flint_usage.md).
+option(FLASHRT_ENABLE_FLINT "Build Flint SM120 NVFP4 W4A16 model kernels" OFF)
+if(FLASHRT_ENABLE_FLINT AND NOT GPU_ARCH STREQUAL "120")
+  message(FATAL_ERROR "FLASHRT_ENABLE_FLINT requires GPU_ARCH=120")
+endif()
+if(FLASHRT_ENABLE_FLINT)
+  pybind11_add_module(flash_rt_flint
+    csrc/flint_bindings.cpp
+    csrc/kernels/flint/flint_repack.cu
+    csrc/kernels/flint/flint_decode.cu
+    csrc/kernels/flint/flint_decode_fused.cu
+    csrc/kernels/flint/flint_attention.cu
+    csrc/kernels/flint/flint_gemm.cu
+    csrc/kernels/flint/flint_prefill.cu)
+  set_target_properties(flash_rt_flint PROPERTIES
+    CUDA_STANDARD 17
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+  target_include_directories(flash_rt_flint PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels)
+  target_compile_options(flash_rt_flint PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      ${GPU_GENCODE}
+    >)
+  target_link_libraries(flash_rt_flint PRIVATE CUDA::cudart)
+  install(TARGETS flash_rt_flint LIBRARY DESTINATION flash_rt)
+  message(STATUS "Flint kernels: ENABLED (separate module flash_rt_flint)")
+else()
+  message(STATUS "Flint kernels: DISABLED (set FLASHRT_ENABLE_FLINT=ON on sm_120)")
+endif()
+
 if(FLASHRT_BUILD_QWEN3_VL)
   # SM120 (RTX 5090): NVFP4/FP8 ViT helpers. SM89 (Ada): native FP8 block-128
   # GEMM/GEMV + fused act/norm-quant + QK norm-rope kernels for the official
   # FP8 Qwen3-VL path. SM87 (Jetson Orin): BF16 ViT helper module only; the
   # language path reuses the generic flash_rt_kernels BF16 Qwen3 helpers.
+  # SM110 (Jetson Thor): BF16 ViT tower (SDPA attention, no FP8 block-128
+  # path) plus the M=1 decode GEMVs and the batched QK norm-rope prefill.
   # All build into a separate module so neither bloats flash_rt_kernels.so.
   if(NOT (GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "89" OR
-          GPU_ARCH STREQUAL "87"))
+          GPU_ARCH STREQUAL "87" OR GPU_ARCH STREQUAL "110"))
     message(FATAL_ERROR
       "FLASHRT_BUILD_QWEN3_VL requires GPU_ARCH=120 (RTX 5090 / sm_120) or "
-      "GPU_ARCH=89 (Ada / sm_89) or GPU_ARCH=87 (Jetson Orin / sm_87); "
-      "got '${GPU_ARCH}'.")
+      "GPU_ARCH=89 (Ada / sm_89) or GPU_ARCH=87 (Jetson Orin / sm_87) or "
+      "GPU_ARCH=110 (Jetson Thor / sm_110); got '${GPU_ARCH}'.")
   endif()
 
   set(QWEN3_VL_SOURCES
@@ -1097,9 +1750,27 @@ if(FLASHRT_BUILD_QWEN3_VL)
       csrc/kernels/qwen3_qkv_post_proc.cu
       csrc/kernels/bf16_matmul_bf16.cu)
   elseif(GPU_ARCH STREQUAL "87")
+    # Weight-only quantized decode GEMVs ship alongside the bf16 one; the
+    # int8/int4 pair is the Ampere-friendly tier (hardware I2F dequant),
+    # while e4m3/e2m1 need the FP8 conversion sm_87 lacks.
     list(APPEND QWEN3_VL_SOURCES
       csrc/kernels/bf16_matmul_bf16.cu
-      csrc/kernels/qwen3_vl_bf16_gemv_m1.cu)
+      csrc/kernels/qwen3_vl_bf16_gemv_m1.cu
+      csrc/kernels/qwen3_vl_int8_gemv_m1.cu
+      csrc/kernels/qwen3_vl_int4_gemv_m1.cu
+      csrc/kernels/qwen3_vl_w8_gemv_m1.cu
+      csrc/kernels/qwen3_vl_w4_gemv_m1.cu
+      csrc/kernels/qwen3_int8_kv.cu)
+  elseif(GPU_ARCH STREQUAL "110")
+    # Thor: BF16 ViT tower (SDPA attention — no FP8 block-128 ViT path here),
+    # the e4m3/e2m1 decode GEMVs (Thor has hardware FP8 conversion, unlike
+    # Orin), plus the batched QK norm-rope kernel the BF16 prefill uses.
+    list(APPEND QWEN3_VL_SOURCES
+      csrc/kernels/bf16_matmul_bf16.cu
+      csrc/kernels/qwen3_vl_bf16_gemv_m1.cu
+      csrc/kernels/qwen3_vl_w8_gemv_m1.cu
+      csrc/kernels/qwen3_vl_w4_gemv_m1.cu
+      csrc/kernels/qwen3_qkv_post_proc.cu)
   endif()
 
   pybind11_add_module(flash_rt_qwen3_vl_kernels ${QWEN3_VL_SOURCES})
@@ -1107,13 +1778,27 @@ if(FLASHRT_BUILD_QWEN3_VL)
     target_compile_definitions(flash_rt_qwen3_vl_kernels PRIVATE
       ENABLE_QWEN3_VL_FP8_ACT=1)
   endif()
-  if(GPU_ARCH STREQUAL "87" OR GPU_ARCH STREQUAL "89")
+  if(GPU_ARCH STREQUAL "87" OR GPU_ARCH STREQUAL "89" OR
+     GPU_ARCH STREQUAL "110")
     target_compile_definitions(flash_rt_qwen3_vl_kernels PRIVATE
       ENABLE_QWEN3_VL_BF16_CUBLASLT=1)
   endif()
-  if(GPU_ARCH STREQUAL "87")
+  if(GPU_ARCH STREQUAL "87" OR GPU_ARCH STREQUAL "110")
     target_compile_definitions(flash_rt_qwen3_vl_kernels PRIVATE
       ENABLE_QWEN3_VL_BF16_GEMV_M1=1)
+  endif()
+  # INT8/INT4 decode GEMVs + INT8 KV cache: Orin only. Thor has hardware FP8
+  # conversion so it uses the e4m3/e2m1 tiers, and its attention backend has no
+  # INT8 KV path, so building these there would export unused bindings.
+  if(GPU_ARCH STREQUAL "87")
+    target_compile_definitions(flash_rt_qwen3_vl_kernels PRIVATE
+      ENABLE_QWEN3_VL_INT_DECODE=1)
+  endif()
+  # Arches that compile qwen3_qkv_post_proc.cu. Kept separate from
+  # ENABLE_SM89_BLOCK_FP8_GEMM so Thor binds these without the FP8 path.
+  if(GPU_ARCH STREQUAL "89" OR GPU_ARCH STREQUAL "110")
+    target_compile_definitions(flash_rt_qwen3_vl_kernels PRIVATE
+      ENABLE_QWEN3_VL_QKV_POSTPROC=1)
   endif()
   if(GPU_ARCH STREQUAL "89")
     target_compile_definitions(flash_rt_qwen3_vl_kernels PRIVATE
@@ -1138,7 +1823,8 @@ if(FLASHRT_BUILD_QWEN3_VL)
       ${GPU_GENCODE}
     >)
   target_link_libraries(flash_rt_qwen3_vl_kernels PRIVATE CUDA::cudart)
-  if(GPU_ARCH STREQUAL "87" OR GPU_ARCH STREQUAL "89")
+  if(GPU_ARCH STREQUAL "87" OR GPU_ARCH STREQUAL "89" OR
+     GPU_ARCH STREQUAL "110")
     # bf16_matmul_bf16 (ViT/language bf16 linears) uses cuBLASLt.
     target_link_libraries(flash_rt_qwen3_vl_kernels PRIVATE CUDA::cublasLt)
   endif()
@@ -1205,6 +1891,10 @@ endif()
 pybind11_add_module(flash_rt_kernels
   csrc/gemm/gemm_runner.cu
   csrc/kernels/norm.cu
+  csrc/kernels/linear_f32.cu
+  csrc/kernels/resize_norm.cu
+  csrc/kernels/gelu_mul.cu
+  csrc/quantize/gelu_mul_quant_nvfp4_swizzled.cu
   csrc/kernels/activation.cu
   csrc/kernels/rope.cu
   csrc/kernels/quantize.cu
@@ -1230,7 +1920,10 @@ pybind11_add_module(flash_rt_kernels
   csrc/quantize/rope_apply_bf16.cu
   csrc/gemm/fp8_block128_gemm.cu
   csrc/kernels/silu_mul_qwen36.cu
+  csrc/kernels/act_bf16.cu
   csrc/kernels/embedding_lookup_bf16.cu
+  csrc/kernels/rms_norm_hf_bf16.cu
+  csrc/kernels/bf16_matmul_cublaslt_ref.cu
   # qwen3_5_moe-family RTX SM120 kernels are NOT listed here -- they are
   # gated into the module below (FLASHRT_ENABLE_QWEN35MOE), so SM89/87/110
   # and non-Nex-N2 builds never compile them. See the gated block after the
@@ -1244,6 +1937,97 @@ pybind11_add_module(flash_rt_kernels
 set_target_properties(flash_rt_kernels PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
+
+# ── Thor-class VLA helper kernels (SM100/SM110 only) ──
+# The masked-softmax MHA variants, the 16-byte-load norm/rope/quantize
+# rewrites, the seqused-fold decoder attention and the vectorized QKV
+# split-RoPE exist for the GROOT N1.7 and Pi0.5 Thor paths; their element
+# math targets SM100-class memory behaviour and no SM8x frontend calls
+# them. Their bindings in csrc/bindings.cpp are guarded by
+# FLASHRT_HAVE_THOR_VLA_KERNELS so source and binding drop together on
+# other architectures.
+if(ENABLE_SM100_CUTLASS)
+  target_sources(flash_rt_kernels PRIVATE
+    csrc/kernels/attention_mha_masked.cu
+    csrc/kernels/vec_fp16_backbone.cu
+    csrc/kernels/attention_seqused_fused.cu
+    csrc/kernels/rope_vec.cu
+    csrc/kernels/qk_norm_rope_rotate_half_bf16.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_HAVE_THOR_VLA_KERNELS=1)
+  message(STATUS "Thor VLA helper kernels: ENABLED (sm_${GPU_ARCH})")
+else()
+  message(STATUS "Thor VLA helper kernels: DISABLED (SM100-class only)")
+endif()
+
+if(FLASHRT_ENABLE_COSMOS3_EDGE)
+  target_sources(flash_rt_kernels PRIVATE csrc/kernels/cosmos3_edge_misc.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_HAVE_COSMOS3_EDGE=1)
+  message(STATUS "Cosmos3-Edge AV kernels: ENABLED (sm_110)")
+else()
+  message(STATUS "Cosmos3-Edge AV kernels: DISABLED")
+endif()
+
+if(FLASHRT_ENABLE_COSMOS3_REASONER)
+  target_sources(flash_rt_kernels PRIVATE
+    csrc/kernels/cosmos3_reasoner_attn.cu
+    csrc/kernels/cosmos3_reasoner_gemv.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_HAVE_COSMOS3_REASONER=1)
+  message(STATUS "Cosmos3 Reasoner kernels: ENABLED (sm_110)")
+else()
+  message(STATUS "Cosmos3 Reasoner kernels: DISABLED")
+endif()
+
+if(FLASHRT_ENABLE_ALPAMAYO15)
+  # FlashDrive W4A8 prefill GEMM (CUTLASS sm100 groupwise INT8, tcgen05). No fast-math: the
+  # epilogue reproduces Marlin's int32 -> float -> * scale -> half rounding exactly.
+  add_library(alpamayo15_fd_w4a8_obj OBJECT csrc/gemm/alpamayo15_flashdrive_w4a8_sm100.cu)
+  set_target_properties(alpamayo15_fd_w4a8_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(alpamayo15_fd_w4a8_obj PRIVATE
+    ${CUTLASS_INCLUDE}
+    ${CUTLASS_DIR}/tools/util/include
+  )
+  target_compile_options(alpamayo15_fd_w4a8_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -O3 ${GPU_GENCODE}>
+  )
+  # the GEMMs honour programmatic dependent launch (they wait for the previous kernel before reading their operands)
+  target_compile_definitions(alpamayo15_fd_w4a8_obj PRIVATE CUTLASS_ENABLE_GDC_FOR_SM100=1)
+  # BF16 GEMMs (vision tower, action expert) on tcgen05 with fused bias / GELU / residual epilogues.
+  add_library(alpamayo15_bf16_gemm_obj OBJECT csrc/gemm/alpamayo15_bf16_gemm_sm100.cu)
+  set_target_properties(alpamayo15_bf16_gemm_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(alpamayo15_bf16_gemm_obj PRIVATE
+    ${CUTLASS_INCLUDE}
+    ${CUTLASS_DIR}/tools/util/include
+  )
+  target_compile_options(alpamayo15_bf16_gemm_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -O3 ${GPU_GENCODE}>
+  )
+  target_compile_definitions(alpamayo15_bf16_gemm_obj PRIVATE CUTLASS_ENABLE_GDC_FOR_SM100=1)
+  target_sources(flash_rt_kernels PRIVATE csrc/kernels/alpamayo15_kernels.cu
+                                         csrc/kernels/alpamayo15_request_kernels.cu
+                                         csrc/gemm/alpamayo15_cublaslt.cu
+                                         csrc/kernels/alpamayo15_flashdrive_kernels.cu
+                                         $<TARGET_OBJECTS:alpamayo15_fd_w4a8_obj>
+                                         $<TARGET_OBJECTS:alpamayo15_bf16_gemm_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_HAVE_ALPAMAYO15=1)
+  message(STATUS "Alpamayo 1.5 kernels: ENABLED (sm_110)")
+else()
+  message(STATUS "Alpamayo 1.5 kernels: DISABLED")
+endif()
+
+if(FLASHRT_ENABLE_AUDIO_CODEBOOK)
+  target_sources(flash_rt_kernels PRIVATE
+    csrc/kernels/delayed_codebook_kernels.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_HAVE_AUDIO_CODEBOOK=1)
+  message(STATUS "Delayed audio-codebook kernels: ENABLED")
+else()
+  message(STATUS "Delayed audio-codebook kernels: DISABLED")
+endif()
 
 # ── Motus VAE FP8 quantize kernels (slim-gated) ──
 # These 5 TUs are used only by the Motus VAE FP8 path (the *_ncdhw* /
@@ -1327,7 +2111,8 @@ if(NOT FLASHRT_SLIM_BUILD OR GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
     csrc/kernels/fp4_w4a4_matvec_sm120.cu
     csrc/kernels/fp4_w4a4_mma_sm120.cu
     csrc/kernels/fp4_w4a4_mma_warpsplit_sm120.cu
-    csrc/kernels/fp4_w4a4_mma_warpsplit_mrows_sm120.cu)
+    csrc/kernels/fp4_w4a4_mma_warpsplit_mrows_sm120.cu
+    csrc/kernels/fp4_w4a4_mma_cksplit_sm120.cu)
   message(STATUS "SM120 NVFP4 W4A16 fp4_w4a4 kernels: ENABLED")
 else()
   message(STATUS "SM120 NVFP4 W4A16 fp4_w4a4 kernels: SKIPPED (slim build)")
@@ -1350,30 +2135,83 @@ else()
   message(STATUS "NVFP4 swizzle/quantize kernels: SKIPPED (slim build)")
 endif()
 
-# ── qwen3_5_moe family (Nex-N2 / Qwen3.6-35B-A3B) SM120 kernels ──
-# Gated: only compiled when explicitly enabled AND on a Blackwell (NVFP4)
-# build. The bindings are #ifdef FLASHRT_HAVE_QWEN35MOE in bindings.cpp, so
-# the symbols are absent (and the .cu never compiled) on every other target.
-if(FLASHRT_ENABLE_QWEN35MOE AND ENABLE_NVFP4)
+# ── Shared SM120 dense GEMM ──
+# Qwen3-VL and qwen3_5_moe both consume this core symbol. Keep its ownership
+# independent of the larger, opt-in MoE source group below.
+if((FLASHRT_BUILD_QWEN3_VL AND ENABLE_NVFP4) OR
+   FLASHRT_ENABLE_QWEN35MOE_CORE)
+  target_sources(flash_rt_kernels PRIVATE
+    csrc/kernels/w16a16_gemm_sm120.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_HAVE_W16A16_SM120=1)
+  message(STATUS "SM120 W16A16 dense GEMM: ENABLED")
+endif()
+
+# ── qwen3_5_moe family (Nex-N2 / Qwen3.6-35B-A3B) kernels ──
+# Three tiers, each with its own compile definition. The matching bindings in
+# csrc/bindings.cpp are guarded on the same macros, so a tier that is off
+# contributes neither symbols nor translation units.
+if(FLASHRT_ENABLE_QWEN35MOE_CORE)
   target_sources(flash_rt_kernels PRIVATE
     csrc/kernels/qwen35moe_layout.cu
-    csrc/kernels/moe_grouped_gemv_sm120.cu
     csrc/kernels/bf16_matvec_sm120.cu
-    csrc/kernels/w4a16_matvec_sm120.cu
-    csrc/kernels/moe_grouped_w4a16_sm120.cu
     csrc/kernels/gdn_recurrent_seq_sm120.cu
+    csrc/kernels/gdn_wy_prefill_edge.cu
+    csrc/kernels/causal_conv1d_rows_edge.cu
     csrc/kernels/act_fuse_sm120.cu
     csrc/kernels/moe_router_topk_sm120.cu
+    csrc/kernels/moe_route_prefill_edge.cu
+    csrc/kernels/moe_shared_combine_edge.cu
+    csrc/kernels/moe_weighted_sum_sm120.cu
+    csrc/kernels/qwen35moe_e0m3_dequant.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_HAVE_QWEN35MOE_CORE=1)
+  message(STATUS "qwen3_5_moe core kernels: ENABLED (sm_${GPU_ARCH})")
+endif()
+
+if(FLASHRT_ENABLE_QWEN35MOE_W4A16)
+  target_sources(flash_rt_kernels PRIVATE
+    csrc/kernels/w4a16_matvec_sm120.cu
+    csrc/kernels/moe_grouped_w4a16_sm120.cu
+    csrc/kernels/w4a16_edge_sm120.cu
+    csrc/kernels/w4a16_mrows_edge_sm120.cu
+    csrc/kernels/w4a16_gemm_sm120.cu
+    csrc/kernels/qwen35moe_grouped_quant.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_HAVE_QWEN35MOE_W4A16=1)
+  # Packed-weight loads in flight per row in the W4A16 GEMVs. The kernels
+  # default to 4, which is the value the SM120 path was validated with. Thor
+  # measures faster at 2 because the kernel is register-limited there (8 blocks
+  # per SM where every other limit allows 24); that is a property of a 20-SM
+  # part and is not assumed to transfer, so it is set only for that target.
+  # Either value produces bit-identical output; see w4a16_edge_sm120.cu.
+  if(GPU_ARCH STREQUAL "110")
+    target_compile_definitions(flash_rt_kernels PRIVATE
+      FLASHRT_W4A16_EDGE_UNROLL=2)
+  endif()
+  message(STATUS "qwen3_5_moe weight-only 4-bit kernels: ENABLED (sm_${GPU_ARCH})")
+endif()
+
+# Block-scaled 4-bit MMA needs the sm_120a/sm_121a CUTLASS path. Refuse rather
+# than build silently broken kernels on other targets.
+if(FLASHRT_ENABLE_QWEN35MOE_W4A4)
+  if(NOT ENABLE_NVFP4)
+    message(FATAL_ERROR
+      "FLASHRT_ENABLE_QWEN35MOE_W4A4 requires a block-scaled-MMA target "
+      "(current GPU_ARCH=${GPU_ARCH}). CUTLASS compiles these kernels on "
+      "other architectures but replaces the MMA with an invalid control "
+      "path, so they would fail at run time. Use "
+      "FLASHRT_ENABLE_QWEN35MOE_CORE and FLASHRT_ENABLE_QWEN35MOE_W4A16 "
+      "instead.")
+  endif()
+  target_sources(flash_rt_kernels PRIVATE
+    csrc/kernels/moe_grouped_gemv_sm120.cu
     csrc/kernels/moe_m16_mma_sm120.cu
     csrc/kernels/moe_m64_mma_sm120.cu
-    csrc/kernels/moe_blocktile_mma_sm120.cu
-    csrc/kernels/moe_weighted_sum_sm120.cu
-    csrc/kernels/w4a16_gemm_sm120.cu
-    csrc/kernels/w16a16_gemm_sm120.cu)
-  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_HAVE_QWEN35MOE=1)
-  message(STATUS "qwen3_5_moe (Nex-N2 / Qwen3.6-35B-A3B) SM120 kernels: ENABLED")
-elseif(FLASHRT_ENABLE_QWEN35MOE)
-  message(STATUS "qwen3_5_moe SM120 kernels: SKIPPED (requires Blackwell NVFP4)")
+    csrc/kernels/moe_blocktile_mma_sm120.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_HAVE_QWEN35MOE_W4A4=1)
+  message(STATUS "qwen3_5_moe block-scaled 4-bit kernels: ENABLED (sm_${GPU_ARCH})")
 endif()
 
 # ── MelBandRoformer custom fused kernels (BF16/FP8, gated) ──
@@ -1416,6 +2254,26 @@ if(ENABLE_SM80_INT8_CUTLASS)
   target_compile_definitions(flash_rt_kernels PRIVATE ENABLE_SM80_INT8_CUTLASS=1)
 endif()
 
+# ── Chameleon-7B model kernels (opt-in, see FLASHRT_ENABLE_CHAMELEON) ──
+# QK Norm/RoPE fused, AWQ FP16 quant, SM80 INT8/INT4 rowwise GEMM fp16-out +
+# FHT/QuaRot rotation. Everything here is Chameleon-specific; model-neutral
+# fp16 norm/quant/activation helpers live in the common layer.
+if(FLASHRT_ENABLE_CHAMELEON)
+  target_sources(flash_rt_kernels PRIVATE
+    csrc/kernels/qk_norm_rope_fused.cu
+    csrc/quantize/awq_quant_fp8_static_fp16.cu)
+  if(ENABLE_SM80_INT8_CUTLASS)
+    target_sources(flash_rt_kernels PRIVATE
+      csrc/gemm/cutlass_sm80_int8_rowwise_fp16out.cu
+      csrc/gemm/cutlass_sm80_int8_rowwise_fp16out_t64x128.cu
+      csrc/gemm/cutlass_sm80_int8_rowwise_fp16out_t256x128.cu
+      csrc/gemm/cutlass_sm80_int4_rowwise.cu
+      csrc/kernels/fht_int4.cu)
+  endif()
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_ENABLE_CHAMELEON=1)
+  message(STATUS "Chameleon-7B model kernels: ENABLED")
+endif()
+
 # SM120a CUTLASS block-128 FP8 GEMM (Path B for Qwen3.6).
 if(GPU_ARCH STREQUAL "120")
   target_sources(flash_rt_kernels PRIVATE
@@ -1425,10 +2283,57 @@ if(GPU_ARCH STREQUAL "120")
     ENABLE_CUTLASS_SM120_BLOCK_FP8=1)
 endif()
 
+# Skinny FP8 decoder GEMM family: sm_120a only (mma.kind::f8f6f4).
+if(FLASHRT_ENABLE_PI05_NVFP4)
+  message(STATUS "Pi0.5 NVFP4 prefix kernels: ENABLED (SM120, runtime opt-in)")
+  target_sources(flash_rt_kernels PRIVATE csrc/kernels/pi05/pi05_geglu_nvfp4_quant.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE ENABLE_PI05_NVFP4=1)
+  # Skinny NVFP4 (W4A4) decoder family: sm_120a only (mma.kind::mxf4nvf4).
+  add_library(pi05_decoder_skinny_fp4_sm120_obj OBJECT
+    csrc/kernels/pi05/pi05_decoder_skinny_fp4_sm120.cu)
+  set_target_properties(pi05_decoder_skinny_fp4_sm120_obj PROPERTIES
+    CUDA_STANDARD 17
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(pi05_decoder_skinny_fp4_sm120_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/gemm/fp4
+  )
+  target_compile_options(pi05_decoder_skinny_fp4_sm120_obj PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:
+      --expt-relaxed-constexpr -O3
+      --ftz=true --prec-div=false --prec-sqrt=false
+      ${GPU_GENCODE}
+    >
+  )
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:pi05_decoder_skinny_fp4_sm120_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_PI05_DECODER_FP4_SM120=1)
+else()
+  message(STATUS "Pi0.5 NVFP4 prefix kernels: DISABLED")
+endif()
+if(FLASHRT_ENABLE_PI05_SDE)
+  message(STATUS "Pi0.5 SDE kernels: ENABLED (runtime opt-in)")
+  target_sources(flash_rt_kernels PRIVATE csrc/kernels/pi05/pi05_sde_step.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE ENABLE_PI05_SDE=1)
+  if(FLASHRT_ENABLE_PI05_SKINNY)
+    target_compile_definitions(pi05_decoder_skinny_sm120_obj PRIVATE ENABLE_PI05_SDE=1)
+  endif()
+else()
+  message(STATUS "Pi0.5 SDE kernels: DISABLED")
+endif()
+if(FLASHRT_ENABLE_PI05_SKINNY)
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:pi05_decoder_skinny_sm120_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_PI05_DECODER_SKINNY_SM120=1)
+endif()
+
 # Dedicated M=1 decode GEMV (FP8 + BF16); linked + macro defined wherever the
-# object is built (sm89 / sm120) so the ENABLE_DECODE_GEMV_M1 bindings always
+# object is built (sm89 / sm110 / sm120) so the ENABLE_DECODE_GEMV_M1 bindings always
 # resolve, independent of FLASHRT_ENABLE_MOTUS.
-if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121" OR
+if(GPU_ARCH STREQUAL "110" OR GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121" OR
    GPU_ARCH STREQUAL "89")
   target_sources(flash_rt_kernels PRIVATE
     $<TARGET_OBJECTS:decode_gemv_m1_obj>)
@@ -1436,7 +2341,8 @@ if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121" OR
     ENABLE_DECODE_GEMV_M1=1)
 endif()
 
-if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
+if((GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
+   AND FLASHRT_ENABLE_QWEN3_FP8_PREFILL)
   target_sources(flash_rt_kernels PRIVATE
     $<TARGET_OBJECTS:qwen3_prefill_sm120_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE
@@ -1452,6 +2358,28 @@ if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121")
     csrc/quantize/nvfp4_sf_reshape_sm120.cu)
   target_compile_definitions(flash_rt_kernels PRIVATE
     ENABLE_CUTLASS_SM120_NVFP4_W4A16=1)
+  if(FLASHRT_ENABLE_NVFP4_SKINNY)
+    target_sources(flash_rt_kernels PRIVATE
+      $<TARGET_OBJECTS:nvfp4_skinny_sm120_obj>)
+    target_compile_definitions(flash_rt_kernels PRIVATE
+      FLASHRT_NVFP4_SKINNY_SM120=1)
+  endif()
+  if(FLASHRT_BUILD_XVLA)
+    # X-VLA model kernels and the additive opt-in shared entries.  The
+    # existing shared symbols (common.cuh, act_bf16, dit_bf16, elementwise,
+    # norm, quantize, fp8_per_token_block_quant and the CUTLASS wrappers) are
+    # not modified.  The X-VLA pipeline calls only the *_pdl / *_v3 / *_v2
+    # entries below; the old models keep the old entries.
+    target_sources(flash_rt_kernels PRIVATE
+      csrc/kernels/xvla_fp4_gemm_sm120.cu
+      csrc/kernels/xvla_rtx.cu
+      csrc/kernels/xvla_vision_sm120.cu
+      csrc/kernels/pdl_shared.cu
+      csrc/kernels/xvla_quantize_pdl.cu
+      csrc/kernels/xvla_fp8_quant_pdl.cu)
+    target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_BUILD_XVLA=1)
+    message(STATUS "X-VLA RTX SM120 kernels: ENABLED")
+  endif()
   if(FLASHRT_ENABLE_SM120_DEV_KERNELS)
     target_sources(flash_rt_kernels PRIVATE
       $<TARGET_OBJECTS:sm120_nvfp4_dev_obj>)
@@ -1472,12 +2400,32 @@ if(GPU_ARCH STREQUAL "110")
     ENABLE_CUTLASS_SM100_NVFP4_W4A16=1)
 endif()
 
+# The grouped MoE GEMM built above, linked and declared only when the model
+# tier that calls it is on.
+if(ENABLE_QWEN35MOE_GROUPED_SM100)
+  target_sources(flash_rt_kernels PRIVATE
+    $<TARGET_OBJECTS:qwen35moe_nvfp4_grouped_sm100_obj>)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    FLASHRT_HAVE_QWEN35MOE_GROUPED_SM100=1)
+endif()
+
 if(GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121" OR
    GPU_ARCH STREQUAL "110")
   target_sources(flash_rt_kernels PRIVATE
     $<TARGET_OBJECTS:qwen36_flashinfer_xqa_obj>)
   target_compile_definitions(flash_rt_kernels PRIVATE
     ENABLE_QWEN36_FLASHINFER_XQA=1)
+endif()
+
+if(GPU_ARCH STREQUAL "110")
+  target_sources(flash_rt_kernels PRIVATE
+    csrc/conv/fp8_conv3d_sm120_v17.cu
+    csrc/conv/fp8_conv3d_sm120_v18.cu
+    csrc/conv/bf16_conv3d_v0_sm110.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE
+    ENABLE_FP8_CONV3D_V17=1
+    ENABLE_FP8_CONV3D_V18=1
+    ENABLE_BF16_CONV3D_V0=1)
 endif()
 
 if(FLASHRT_ENABLE_MOTUS AND GPU_ARCH STREQUAL "120")
@@ -1496,8 +2444,9 @@ if(FLASHRT_ENABLE_MOTUS AND GPU_ARCH STREQUAL "120")
     ENABLE_TINYFP8_KERNELS=1)
 endif()
 
-# (ENABLE_FA2 object-lib is linked into flash_rt_fa2.so only — see
-# the dedicated pybind11_add_module(flash_rt_fa2 ...) above. The main
+# (ENABLE_FA2 object-lib is linked directly into flash_rt_fa2.so by default.
+# Native C++ builds opt into libflashrt_fa2_raw.so and may link the adapter
+# against that single implementation. The main
 # flash_rt_kernels.so deliberately does NOT pull FA2 in, so rebuilds
 # of our hand-written kernels don't re-trigger the FA2 codegen tax.)
 
@@ -1513,6 +2462,35 @@ target_include_directories(flash_rt_kernels PRIVATE
   ${CUTLASS_INCLUDE}
   ${CUTLASS_DIR}/tools/util/include
 )
+
+# ── Hy-Embodied-0.5-VLA model kernels (opt-in) ──
+# HyVLA sources compile only when FLASHRT_ENABLE_HYVLA=ON together with the
+# matching architecture gate. HyVLA OFF leaves the default SM87/SM110 build
+# and symbol surface unchanged.
+option(FLASHRT_ENABLE_HYVLA "Build HyVLA model kernels" OFF)
+if(FLASHRT_ENABLE_HYVLA AND GPU_ARCH STREQUAL "110")
+  target_sources(flash_rt_kernels PRIVATE
+    csrc/kernels/hyvla_fused_thor.cu
+    csrc/kernels/hyvla_vit_fuse.cu
+    csrc/kernels/hyvla_quant_fp8_thor.cu
+    csrc/kernels/hyvla_ffn_fp8_thor.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_HAVE_HYVLA_THOR=1)
+  message(STATUS "Hy-VLA Thor SM110 kernels: ENABLED")
+endif()
+
+# The fused RoPE+QKNorm+KV-write megakernel is plain CUDA (no SM110-only
+# instructions) and removes ~11 launches per attention block; the FP8
+# Thor kernels stay SM110-only.
+if(FLASHRT_ENABLE_HYVLA AND (GPU_ARCH STREQUAL "87" OR
+                             GPU_ARCH STREQUAL "120" OR GPU_ARCH STREQUAL "121"))
+  target_sources(flash_rt_kernels PRIVATE
+    csrc/kernels/hyvla_fused_thor.cu
+    csrc/kernels/hyvla_vit_fuse.cu
+    csrc/kernels/hyvla_prefill_attn.cu
+    csrc/kernels/hyvla_euler.cu)
+  target_compile_definitions(flash_rt_kernels PRIVATE FLASHRT_HAVE_HYVLA_ORIN=1)
+  message(STATUS "Hy-VLA SM87/SM120/SM121 fused attention-prep kernel: ENABLED")
+endif()
 
 target_link_libraries(flash_rt_kernels PRIVATE
   CUDA::cublas
@@ -1543,16 +2521,41 @@ if(ENABLE_SM100_CUTLASS)
     csrc/quantize/quantize_fp4_dynamic.cu
     csrc/quantize/reshape_scales_sfa.cu
     csrc/quantize/quantize_fp4_sfa.cu
+    csrc/quantize/quantize_fp4_sfa_vec.cu
     csrc/fused_fp16/rms_norm_noweight_fp16.cu
     csrc/fused_fp4/norm_silu_fp4_sfa.cu
     csrc/fused_fp4/silu_mul_fp4_sfa_v2.cu
+    csrc/fused_fp4/silu_mul_fp4_sfa_vec.cu
+    csrc/fused_fp4/layer_norm_fp4_sfa.cu
+    csrc/gemm/fp4/cutlass_fp4_gemm_siglip_ffn_sm100.cu
     csrc/fused_fp4/res_rms_fp4_sfa_v2.cu
     csrc/fused_fp4/per_channel_mul_fp16.cu
     csrc/fused_fp4/res_rms_mul_fp4_sfa.cu
     csrc/fused_fp4/silu_mul_mul_fp4_sfa_v2.cu
     csrc/fused_fp4/silu_mul_two_fp4_to_fp4.cu
     csrc/gemm/fp4/cutlass_fp4_gemm_fp4out.cu
+    csrc/gemm/fp4/cutlass_fp4_gemm_bias_bf16_sm100.cu
+    csrc/quantize/quantize_fp4_sfa_bf16.cu
+    csrc/fused_fp4/dit_norm_fp4_sfa.cu
+    csrc/fused_fp4/silu_mul_fp4_sfa_bf16.cu
+    csrc/gemm/fp4/cutlass_fp4_gemm_geglu_il_sm100.cu
+    csrc/quantize/quantize_e0m3_sfa.cu
+    csrc/gemm/fp4/cutlass_fp4_gemm_e0m3w_sm100.cu
+    csrc/fused_fp4/pi05_e0m3_act.cu
+    csrc/fused_fp4/siglip_ln_vec.cu
   )
+  if(FLASHRT_ENABLE_COSMOS3_EDGE)
+    target_sources(fp4_kernels_obj PRIVATE
+      csrc/fused_fp4/cosmos3_edge_fp4.cu
+      csrc/gemm/fp4/cosmos3_edge_fp4_gemm_relu2_fp4out.cu)
+    target_compile_definitions(fp4_kernels_obj PRIVATE FLASHRT_HAVE_COSMOS3_EDGE=1)
+  endif()
+  if(FLASHRT_ENABLE_ALPAMAYO15)
+    target_sources(fp4_kernels_obj PRIVATE
+      csrc/gemm/fp4/alpamayo15_nvfp4_gemm_sm100.cu
+      csrc/quantize/alpamayo15_nvfp4_rows.cu)
+    target_compile_definitions(fp4_kernels_obj PRIVATE FLASHRT_HAVE_ALPAMAYO15=1)
+  endif()
   set_target_properties(fp4_kernels_obj PROPERTIES
     CUDA_STANDARD 17
     POSITION_INDEPENDENT_CODE ON
@@ -1584,6 +2587,12 @@ if(ENABLE_SM100_CUTLASS)
   target_include_directories(flash_rt_fp4 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc
   )
+  if(FLASHRT_ENABLE_COSMOS3_EDGE)
+    target_compile_definitions(flash_rt_fp4 PRIVATE FLASHRT_HAVE_COSMOS3_EDGE=1)
+  endif()
+  if(FLASHRT_ENABLE_ALPAMAYO15)
+    target_compile_definitions(flash_rt_fp4 PRIVATE FLASHRT_HAVE_ALPAMAYO15=1)
+  endif()
   target_link_libraries(flash_rt_fp4 PRIVATE CUDA::cudart)
   install(TARGETS flash_rt_fp4 DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
 endif()
@@ -1676,4 +2685,39 @@ if(JAX_FFI_DETECT_RESULT EQUAL 0
   install(TARGETS flash_rt_jax_ffi DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
 else()
   message(STATUS "JAX FFI: SKIPPED (jax.ffi not importable or ffi.h missing)")
+endif()
+
+# Optional Pi0.5 Thor lowering. Shared kernels and other hardware stay unchanged.
+option(FLASHRT_ENABLE_PI05_THOR "Build optimized Pi0.5 SM110 kernels" OFF)
+if(FLASHRT_ENABLE_PI05_THOR)
+  if(NOT GPU_ARCH STREQUAL "110" OR NOT ENABLE_SM100_CUTLASS)
+    message(FATAL_ERROR "FLASHRT_ENABLE_PI05_THOR requires GPU_ARCH=110 and SM100 CUTLASS")
+  endif()
+  add_library(pi05_thor_obj OBJECT
+    csrc/kernels/pi05/thor/pi05_rowops.cu
+    csrc/kernels/pi05/thor/pi05_rowops_swizzled.cu
+    csrc/kernels/pi05/thor/pi05_l2_prefetch.cu
+    csrc/kernels/pi05/thor/pi05_quantize_fp8.cu
+    csrc/kernels/pi05/thor/pi05_gemm_fp8.cu
+    csrc/kernels/pi05/thor/pi05_rope.cu
+    csrc/kernels/pi05/thor/pi05_norm_fp4.cu
+    csrc/kernels/pi05/thor/pi05_pdl.cu
+    csrc/kernels/pi05/thor/pi05_action_edges.cu
+    csrc/kernels/pi05/thor/pi05_cutlass_fp4_gemm_variants.cu
+    csrc/kernels/pi05/thor/pi05_cutlass_fp4_gemm_variants_earlyb.cu
+    csrc/kernels/pi05/thor/pi05_cutlass_fp4_gemm_variants_swapenc.cu
+    csrc/kernels/pi05/thor/pi05_cutlass_fp4_gemm_geglu_il_sm100.cu
+    csrc/kernels/pi05/thor/pi05_cutlass_fp4_gemm_geglu_il_swap_sm100.cu
+    csrc/kernels/pi05/thor/pi05_cutlass_fp4_gemm_siglip_ffn_variants_sm100.cu
+    csrc/kernels/pi05/thor/pi05_patch_embed.cu
+)
+  set_target_properties(pi05_thor_obj PROPERTIES CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON CUDA_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
+  target_include_directories(pi05_thor_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc ${CUTLASS_INCLUDE} ${CUTLASS_DIR}/tools/util/include)
+  target_compile_options(pi05_thor_obj PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -O3 --use_fast_math ${GPU_GENCODE}>)
+  target_compile_definitions(pi05_thor_obj PRIVATE CUTLASS_ARCH_MMA_SM100_SUPPORTED=1 CUTLASS_ENABLE_GDC_FOR_SM100=1)
+  pybind11_add_module(flash_rt_pi05_thor csrc/kernels/pi05/thor/pi05_bindings.cpp)
+  target_sources(flash_rt_pi05_thor PRIVATE $<TARGET_OBJECTS:pi05_thor_obj>)
+  target_include_directories(flash_rt_pi05_thor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
+  target_link_libraries(flash_rt_pi05_thor PRIVATE CUDA::cudart)
+  set_target_properties(flash_rt_pi05_thor PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/flash_rt)
 endif()

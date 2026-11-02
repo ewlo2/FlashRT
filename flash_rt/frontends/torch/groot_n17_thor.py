@@ -40,6 +40,11 @@ class GrootN17TorchFrontendThor:
     # accuracy baseline).
     _DIT_USE_FP8 = True
     _DIT_FP8_IMPL = "thor_epilogue"
+    # DiT quantization tier: "fp8" (calibrated FFN/QKV FP8, default) or
+    # "fp4" (every DiT GEMM as block-scaled NVFP4 with fused epilogues —
+    # see GrootN17TorchFrontendThorFP4). The DiT at M=41 is
+    # weight-bandwidth-bound, so the FP4 tier halves its dominant cost.
+    _DIT_QUANT = "fp8"
 
     def __init__(
         self,
@@ -806,12 +811,15 @@ class GrootN17TorchFrontendThor:
             K.gpu_copy(dit_h, self._k_state_feat.data_ptr(), 1536 * 2, s)
             K.gpu_copy(dit_h + 1536 * 2, self._k_ae_out.data_ptr(), T * 1536 * 2, s)
 
-        def _post_fwd(step, s):
+        def _post_fwd(step, s, out_norm_done=False):
             # output projection (AdaLN → proj_out_2) + action_decode + Euler.
+            # out_norm_done: the DiT's last consumer already wrote the output
+            # AdaLN into _k_hmod.
             T = action_horizon
-            K.ada_layer_norm_bf16(dit_h, self._k_oproj_scale[step].data_ptr(),
-                                  self._k_oproj_shift[step].data_ptr(),
-                                  self._k_hmod.data_ptr(), Sa, 1536, 1e-5, s)
+            if not out_norm_done:
+                K.ada_layer_norm_bf16(dit_h, self._k_oproj_scale[step].data_ptr(),
+                                      self._k_oproj_shift[step].data_ptr(),
+                                      self._k_hmod.data_ptr(), Sa, 1536, 1e-5, s)
             mg.bf16_nn(self._k_hmod.data_ptr(), w["po2"].data_ptr(),
                        self._k_hout.data_ptr(), Sa, 1024, 1536, s)
             K.add_bias_bf16(self._k_hout.data_ptr(), w["po2b"].data_ptr(), Sa, 1024, s)
@@ -833,16 +841,30 @@ class GrootN17TorchFrontendThor:
         # quantize. Skipped for the full-FP16 reference (``_DIT_USE_FP8`` off),
         # which keeps the DiT bf16 — dit_forward / _step_fwd fall back to the
         # bf16 path when the FP8 weights are absent from ``step_weights`` / ``bp``.
-        if self._DIT_USE_FP8:
+        dit_quant = getattr(self, "_DIT_QUANT", "fp8")
+        if dit_quant == "fp4":
+            # NVFP4 needs no activation calibration (per-16-element dynamic
+            # scales); just quantize the weights and splice the pointers.
+            self._quantize_dit_fp4(step_weights, bp, action_horizon)
+        elif dit_quant == "nvfp4_skinny":
+            # Skinny NVFP4 DiT (RTX): quantized weights + fused consumers,
+            # dynamic activation scales; see pipeline_rtx_nvfp4.
+            self._prepare_dit_nvfp4_skinny(step_weights, bp, dims, num_inference_timesteps, Sa)
+        elif self._DIT_USE_FP8:
             self._calibrate_quantize_dit_ffn(
                 num_inference_timesteps, action_horizon, _state_fwd, _ae_fwd,
                 _post_fwd, step_weights, bp, dims)
 
         def _step_fwd(step, s):
             _ae_fwd(step, s)
+            if dit_quant == "nvfp4_skinny":
+                self._dit_nvfp4_skinny_step(step, step_weights[step], dims, s)
+                _post_fwd(step, s, out_norm_done=True)
+                return
             pipeline_thor.dit_forward(
                 gemm=self._gemm, fvk=K, bufs=bp, weights=step_weights[step],
-                dims=dims, attn=self._dit_attn, stream=s)
+                dims=dims, attn=self._dit_attn, stream=s,
+                fvk_fp4=getattr(self, "_fvk_fp4", None))
             _post_fwd(step, s)
 
         self._kdit_fwd = (_state_fwd, _step_fwd)
@@ -890,25 +912,30 @@ class GrootN17TorchFrontendThor:
         they need in ``self.<stage>_*`` attrs."""
         from flash_rt.models.groot_n17 import calibration as cal
         device = self.device
+        fp8_max = float(getattr(self, "_weight_fp8_max_finite", cal.FP8_MAX))
 
         def to_devs(amaxes):
-            return [cal.amax_to_dev_scale(a, device=device) for a in amaxes]
+            return [cal.amax_to_dev_scale(
+                a, device=device, fp8_max=fp8_max) for a in amaxes]
+
+        def alpha(amax, weight_scale):
+            return cal.alpha(amax, weight_scale, fp8_max=fp8_max)
 
         # ── ViT (24L × 4 quants per layer; alpha = act × weight) ───────
         self._vit_act_qkv_dev = to_devs(out_vit["vit_act_qkv"])
         self._vit_act_o_dev   = to_devs(out_vit["vit_act_o"])
         self._vit_act_fc1_dev = to_devs(out_vit["vit_act_fc1"])
         self._vit_act_fc2_dev = to_devs(out_vit["vit_act_fc2"])
-        self._vit_alpha_q = [cal.alpha(out_vit["vit_act_qkv"][i], self._vit_alpha[i*4+0]) for i in range(24)]
-        self._vit_alpha_o = [cal.alpha(out_vit["vit_act_o"][i],   self._vit_alpha[i*4+1]) for i in range(24)]
-        self._vit_alpha_fc1 = [cal.alpha(out_vit["vit_act_fc1"][i], self._vit_alpha[i*4+2]) for i in range(24)]
-        self._vit_alpha_fc2 = [cal.alpha(out_vit["vit_act_fc2"][i], self._vit_alpha[i*4+3]) for i in range(24)]
+        self._vit_alpha_q = [alpha(out_vit["vit_act_qkv"][i], self._vit_alpha[i*4+0]) for i in range(24)]
+        self._vit_alpha_o = [alpha(out_vit["vit_act_o"][i], self._vit_alpha[i*4+1]) for i in range(24)]
+        self._vit_alpha_fc1 = [alpha(out_vit["vit_act_fc1"][i], self._vit_alpha[i*4+2]) for i in range(24)]
+        self._vit_alpha_fc2 = [alpha(out_vit["vit_act_fc2"][i], self._vit_alpha[i*4+3]) for i in range(24)]
 
         # ── DeepStack (3 mergers × 2 quants) ───────────────────────────
         self._dsm_act_fc1_dev = to_devs(out_ds["deepstack_act_fc1"])
         self._dsm_act_fc2_dev = to_devs(out_ds["deepstack_act_fc2"])
-        self._dsm_alpha_fc1 = [cal.alpha(out_ds["deepstack_act_fc1"][j], self._dsm_alpha[j*2+0]) for j in range(3)]
-        self._dsm_alpha_fc2 = [cal.alpha(out_ds["deepstack_act_fc2"][j], self._dsm_alpha[j*2+1]) for j in range(3)]
+        self._dsm_alpha_fc1 = [alpha(out_ds["deepstack_act_fc1"][j], self._dsm_alpha[j*2+0]) for j in range(3)]
+        self._dsm_alpha_fc2 = [alpha(out_ds["deepstack_act_fc2"][j], self._dsm_alpha[j*2+1]) for j in range(3)]
 
         # ── LLM (16L × 4 distinct act scales; 5 alphas/layer for 5 GEMMs) ──
         self._llm_act_qkv_dev    = to_devs(out_llm["llm_act_qkv"])
@@ -916,11 +943,11 @@ class GrootN17TorchFrontendThor:
         self._llm_act_gateup_dev = to_devs(out_llm["llm_act_gateup"])
         self._llm_act_down_dev   = to_devs(out_llm["llm_act_down"])
         # _llm_alpha layout: [qkv, o, gate, up, down] per layer
-        self._llm_alpha_qkv  = [cal.alpha(out_llm["llm_act_qkv"][i], self._llm_alpha[i*5+0]) for i in range(16)]
-        self._llm_alpha_o    = [cal.alpha(out_llm["llm_act_o"][i],   self._llm_alpha[i*5+1]) for i in range(16)]
-        self._llm_alpha_gate = [cal.alpha(out_llm["llm_act_gateup"][i], self._llm_alpha[i*5+2]) for i in range(16)]
-        self._llm_alpha_up   = [cal.alpha(out_llm["llm_act_gateup"][i], self._llm_alpha[i*5+3]) for i in range(16)]
-        self._llm_alpha_down = [cal.alpha(out_llm["llm_act_down"][i],   self._llm_alpha[i*5+4]) for i in range(16)]
+        self._llm_alpha_qkv = [alpha(out_llm["llm_act_qkv"][i], self._llm_alpha[i*5+0]) for i in range(16)]
+        self._llm_alpha_o = [alpha(out_llm["llm_act_o"][i], self._llm_alpha[i*5+1]) for i in range(16)]
+        self._llm_alpha_gate = [alpha(out_llm["llm_act_gateup"][i], self._llm_alpha[i*5+2]) for i in range(16)]
+        self._llm_alpha_up = [alpha(out_llm["llm_act_gateup"][i], self._llm_alpha[i*5+3]) for i in range(16)]
+        self._llm_alpha_down = [alpha(out_llm["llm_act_down"][i], self._llm_alpha[i*5+4]) for i in range(16)]
 
         # ── VLSA (4L × 4 distinct act scales; 6 alphas/layer for 6 GEMMs) ──
         self._vlsa_act_qkv_dev = to_devs(out_vlsa["vlsa_act_qkv"])
@@ -928,12 +955,12 @@ class GrootN17TorchFrontendThor:
         self._vlsa_act_fc1_dev = to_devs(out_vlsa["vlsa_act_fc1"])
         self._vlsa_act_fc2_dev = to_devs(out_vlsa["vlsa_act_fc2"])
         # _vlsa_alpha layout: [q, k, v, o, fc1, fc2] per layer
-        self._vlsa_alpha_q   = [cal.alpha(out_vlsa["vlsa_act_qkv"][i], self._vlsa_alpha[i*6+0]) for i in range(4)]
-        self._vlsa_alpha_k   = [cal.alpha(out_vlsa["vlsa_act_qkv"][i], self._vlsa_alpha[i*6+1]) for i in range(4)]
-        self._vlsa_alpha_v   = [cal.alpha(out_vlsa["vlsa_act_qkv"][i], self._vlsa_alpha[i*6+2]) for i in range(4)]
-        self._vlsa_alpha_o   = [cal.alpha(out_vlsa["vlsa_act_o"][i],   self._vlsa_alpha[i*6+3]) for i in range(4)]
-        self._vlsa_alpha_fc1 = [cal.alpha(out_vlsa["vlsa_act_fc1"][i], self._vlsa_alpha[i*6+4]) for i in range(4)]
-        self._vlsa_alpha_fc2 = [cal.alpha(out_vlsa["vlsa_act_fc2"][i], self._vlsa_alpha[i*6+5]) for i in range(4)]
+        self._vlsa_alpha_q = [alpha(out_vlsa["vlsa_act_qkv"][i], self._vlsa_alpha[i*6+0]) for i in range(4)]
+        self._vlsa_alpha_k = [alpha(out_vlsa["vlsa_act_qkv"][i], self._vlsa_alpha[i*6+1]) for i in range(4)]
+        self._vlsa_alpha_v = [alpha(out_vlsa["vlsa_act_qkv"][i], self._vlsa_alpha[i*6+2]) for i in range(4)]
+        self._vlsa_alpha_o = [alpha(out_vlsa["vlsa_act_o"][i], self._vlsa_alpha[i*6+3]) for i in range(4)]
+        self._vlsa_alpha_fc1 = [alpha(out_vlsa["vlsa_act_fc1"][i], self._vlsa_alpha[i*6+4]) for i in range(4)]
+        self._vlsa_alpha_fc2 = [alpha(out_vlsa["vlsa_act_fc2"][i], self._vlsa_alpha[i*6+5]) for i in range(4)]
 
     def _save_calibration_cache(self, out_vit, out_ds, out_llm, out_vlsa) -> None:
         """JSON cache so subsequent set_prompt calls skip the shadow forward.
@@ -949,10 +976,12 @@ class GrootN17TorchFrontendThor:
         except Exception:
             return  # best-effort
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cache_path = CACHE_DIR / f"{ckpt_hash}_n17_Se{self.Se}.json"
+        observation=getattr(self,'_calibration_input_digest','legacy')
+        cache_path = CACHE_DIR / f"{ckpt_hash}_n17_Se{self.Se}_{observation}.json"
 
         payload = {
             "version": 1, "ckpt_hash": ckpt_hash, "Se": self.Se,
+            'calibration_input_digest':observation,
             "embodiment_id": self._embodiment_id,
             "vit_act_qkv": out_vit["vit_act_qkv"],
             "vit_act_o":   out_vit["vit_act_o"],
@@ -1443,6 +1472,55 @@ class GrootN17TorchFrontendThor:
             self._fvk = _fvk
         if not hasattr(self, "_mlp_gemm"):
             self._mlp_gemm = self._fvk.GemmRunner()
+        # NVFP4 cross-KV projections (FP4 DiT tier only): the 32 per-frame
+        # K/V GEMMs are weight-bandwidth-bound (bf16 weights are ~200 MB per
+        # frame); NVFP4 quarters the weight bytes and fuses the bias adds
+        # into the GEMM epilogues. The gathered text/image sources are
+        # shared across all 16 cross layers, so only two activation
+        # quantizes run per frame.
+        if (getattr(self, "_DIT_QUANT", "fp8") == "fp4"
+                and getattr(self, "_CK_FP4", True)):
+            import flash_rt.flash_rt_fp4 as fvk_fp4
+            self._fvk_fp4 = fvk_fp4
+            keep = []
+            self._ck_fp4_keep = keep
+
+            def quant_w(w_kn):
+                w_nk = w_kn.t().contiguous().to(torch.float16)
+                Nw, Kw = w_nk.shape
+                packed = torch.empty(Nw, Kw // 2, dtype=torch.uint8,
+                                     device=dev)
+                sfb = torch.zeros(fvk_fp4.sfa_size_bytes(Nw, Kw, True),
+                                  dtype=torch.uint8, device=dev)
+                rc = fvk_fp4.quantize_fp4_dynamic_sfa_mse_fp16(
+                    w_nk.data_ptr(), packed.data_ptr(), sfb.data_ptr(),
+                    Nw, Kw, True, 0)
+                if rc != 0:
+                    raise RuntimeError(
+                        f"cross-KV FP4 weight quantize failed rc={rc}")
+                keep.extend([packed, sfb])
+                return packed.data_ptr(), sfb.data_ptr()
+
+            self._ck_kw_fp4 = []
+            self._ck_vw_fp4 = []
+            for j in range(16):
+                li = 2 * j
+                self._ck_kw_fp4.append(quant_w(self._dit_k_w[li]))
+                self._ck_vw_fp4.append(quant_w(self._dit_v_w[li]))
+            torch.cuda.synchronize()
+
+            def act_buf(rows, cols):
+                packed = torch.empty(rows, cols // 2, dtype=torch.uint8,
+                                     device=dev)
+                sfa = torch.zeros(
+                    fvk_fp4.sfa_size_bytes(rows, cols, False),
+                    dtype=torch.uint8, device=dev)
+                keep.extend([packed, sfa])
+                return packed, sfa
+
+            self._ck_text_fp4, self._ck_text_sfa = act_buf(nt, 2048)
+            self._ck_image_fp4, self._ck_image_sfa = act_buf(ni, 2048)
+
         # seed the buffers from the current backbone (eager) so a non-graph
         # consumer sees valid K/V immediately.
         self._ck_bb_src.copy_(self._backbone_features.reshape(S, 2048).half())
@@ -1462,11 +1540,44 @@ class GrootN17TorchFrontendThor:
         K.embedding_lookup_bf16(
             self._ck_image_idx.data_ptr(), self._ck_bb.data_ptr(),
             self._ck_image_src.data_ptr(), ni, 2048, s)
+        fp4 = getattr(self, "_fvk_fp4", None)
+        use_fp4 = fp4 is not None and hasattr(self, "_ck_kw_fp4")
+        if use_fp4:
+            rc = fp4.quantize_fp4_dynamic_sfa_bf16_vec(
+                self._ck_text_src.data_ptr(), self._ck_text_fp4.data_ptr(),
+                self._ck_text_sfa.data_ptr(), nt, 2048, False, s)
+            if rc != 0:
+                raise RuntimeError(f"cross-KV text quantize failed rc={rc}")
+            rc = fp4.quantize_fp4_dynamic_sfa_bf16_vec(
+                self._ck_image_src.data_ptr(), self._ck_image_fp4.data_ptr(),
+                self._ck_image_sfa.data_ptr(), ni, 2048, False, s)
+            if rc != 0:
+                raise RuntimeError(f"cross-KV image quantize failed rc={rc}")
         for j in range(16):
             li = 2 * j
             text = (li % 4 == 0)
-            src = self._ck_text_src if text else self._ck_image_src
             N = nt if text else ni
+            if use_fp4:
+                a_fp4 = self._ck_text_fp4 if text else self._ck_image_fp4
+                a_sfa = self._ck_text_sfa if text else self._ck_image_sfa
+                kw, ksf = self._ck_kw_fp4[j]
+                vw, vsf = self._ck_vw_fp4[j]
+                rc = fp4.cutlass_fp4_gemm_bias_bf16(
+                    a_fp4.data_ptr(), a_sfa.data_ptr(), kw, ksf,
+                    self._dit_k_b[li].data_ptr(),
+                    self._dit_cross_K[j].data_ptr(), N, 1536, 2048, s)
+                if rc != 0:
+                    raise RuntimeError(
+                        f"cross-KV FP4 K GEMM layer {li} failed rc={rc}")
+                rc = fp4.cutlass_fp4_gemm_bias_bf16(
+                    a_fp4.data_ptr(), a_sfa.data_ptr(), vw, vsf,
+                    self._dit_v_b[li].data_ptr(),
+                    self._dit_cross_V[j].data_ptr(), N, 1536, 2048, s)
+                if rc != 0:
+                    raise RuntimeError(
+                        f"cross-KV FP4 V GEMM layer {li} failed rc={rc}")
+                continue
+            src = self._ck_text_src if text else self._ck_image_src
             mg.bf16_nn(src.data_ptr(), self._dit_k_w[li].data_ptr(),
                        self._dit_cross_K[j].data_ptr(), N, 1536, 2048, s)
             K.add_bias_bf16(self._dit_cross_K[j].data_ptr(),
@@ -1748,6 +1859,8 @@ class GrootN17TorchFrontendThor:
                 "scale": 1.0 / (HD ** 0.5),
             },
         )
+        if getattr(self, "_KBB_VEC", False):
+            self._dit_attn._use_masked_softmax = True
 
     # ────────────────────────────────────────────────────────────────
     # Normalize / Denormalize helpers (statistics.json, q01/q99)

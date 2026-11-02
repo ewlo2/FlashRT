@@ -138,9 +138,9 @@ def _vlm_block() -> LayerBlock:
 # ═══════════════════════════════════════════════════════════════════════
 #  3. Action expert  (16 layers, alternating SA/CA)
 # ═══════════════════════════════════════════════════════════════════════
-# Even layers (0,2,4,…,14): cross-attention to VLM backbone.
+# Odd layers (1,3,5,…,15): cross-attention to VLM backbone.
 #   k_proj / v_proj: Linear(320, 320) — input is VLM KV cache.
-# Odd layers  (1,3,5,…,15): self-attention over expert hidden.
+# Even layers (0,2,4,…,14): self-attention over expert hidden.
 #   k_proj / v_proj: Linear(320, 720) — input is expert hidden.
 #
 # q_proj is always Linear(960, 720)  (15 heads × 64).
@@ -216,9 +216,11 @@ def _singletons() -> list[Item]:
     ])
 
     # -- Connector (modality projection: vision→text space) ------------
+    # The real checkpoint key carries the extra ``.proj.`` segment
+    # (``nn.Sequential(proj=Linear(...))`` in SmolVLM2).
     items.append(Item(
         "modality_proj",
-        f"{_VLM}.connector.modality_projection.weight",
+        f"{_VLM}.connector.modality_projection.proj.weight",
         [ToFp16()], Attr("modality_projection_weight"),
     ))
 
